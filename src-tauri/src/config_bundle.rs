@@ -112,7 +112,12 @@ pub fn build_bundle(store: &AccountsStoreFile, include_api_keys: bool) -> Result
       })
       .collect(),
     group_chats: store.group_chats.iter().map(group_to_backup).collect(),
-    settings: Some(store.settings.clone()),
+    settings: Some({
+      let mut cloned = store.settings.clone();
+      // 明文 JSON 备份里绝不带上 WebDAV 应用密码
+      cloned.webdav.password.clear();
+      cloned
+    }),
     includes_api_keys: include_api_keys,
   };
 
@@ -290,7 +295,10 @@ pub fn apply_bundle(
     }
   }
 
-  if let Some(settings) = payload.settings {
+  if let Some(mut settings) = payload.settings {
+    if settings.webdav.password.is_empty() {
+      settings.webdav.password = store.settings.webdav.password.clone();
+    }
     store.settings = settings;
     summary.settings_applied = true;
   }
@@ -338,11 +346,7 @@ mod tests {
         workdir: None,
         created_at_ms: now_ms(),
       }],
-      settings: AppSettings {
-        minimize_to_tray: true,
-        global_shortcut: "CommandOrControl+Shift+M".to_string(),
-        auto_approve: false,
-      },
+      settings: AppSettings::default(),
     }
   }
 

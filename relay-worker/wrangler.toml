@@ -1,4 +1,4 @@
-# 根据地 · 加密中转（自建 Cloudflare Worker）
+# 昆仑 · 加密中转（自建 Cloudflare Worker）
 #
 # 本项目不提供、也不预置任何官方中转服务器。想让两台不在同一局域网的设备
 # 互相同步时，请用自己的 Cloudflare 账号部署本目录的 Worker，然后把地址

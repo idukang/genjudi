@@ -22,6 +22,36 @@ fn default_silent_sync_interval_mins() -> u16 {
   15
 }
 
+fn default_webdav_filename() -> String {
+  "genjudi-sync.genjudi".to_string()
+}
+
+/// WebDAV 云同步配置。凭据只保存在本机应用数据目录里的 store 文件内，
+/// 不上传、不外发；同步包本身在本地加密后才写入网盘。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDavConfig {
+  #[serde(default)]
+  pub url: String,
+  #[serde(default)]
+  pub username: String,
+  #[serde(default)]
+  pub password: String,
+  #[serde(default = "default_webdav_filename")]
+  pub filename: String,
+}
+
+impl Default for WebDavConfig {
+  fn default() -> Self {
+    Self {
+      url: String::new(),
+      username: String::new(),
+      password: String::new(),
+      filename: default_webdav_filename(),
+    }
+  }
+}
+
 pub fn default_global_shortcut() -> String {
   #[cfg(target_os = "macos")]
   {
@@ -46,6 +76,8 @@ pub struct AppSettings {
   pub isolate_same_proxy_keep_alive: bool,
   #[serde(default = "default_silent_sync_interval_mins")]
   pub silent_sync_interval_mins: u16,
+  #[serde(default)]
+  pub webdav: WebDavConfig,
 }
 
 impl Default for AppSettings {
@@ -56,6 +88,7 @@ impl Default for AppSettings {
       auto_approve: false,
       isolate_same_proxy_keep_alive: true,
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
+      webdav: WebDavConfig::default(),
     }
   }
 }
@@ -655,6 +688,25 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .and_then(|v| v.as_u64())
     {
       settings.silent_sync_interval_mins = interval.min(120) as u16;
+    }
+    if let Some(webdav_obj) = settings_obj.get("webdav").and_then(|v| v.as_object()) {
+      if let Some(u) = webdav_obj.get("url").and_then(|v| v.as_str()) {
+        settings.webdav.url = u.trim().to_string();
+      }
+      if let Some(u) = webdav_obj.get("username").and_then(|v| v.as_str()) {
+        settings.webdav.username = u.trim().to_string();
+      }
+      if let Some(p) = webdav_obj.get("password").and_then(|v| v.as_str()) {
+        settings.webdav.password = p.to_string();
+      }
+      if let Some(f) = webdav_obj
+        .get("filename")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        settings.webdav.filename = f.to_string();
+      }
     }
   }
 
