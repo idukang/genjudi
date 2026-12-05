@@ -148,7 +148,6 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "https://www.muse.ai".to_string(),
         ],
         verified_methods: vec!["email".to_string(), "phone".to_string()],
-        is_custom: false,
       },
       allowed_hosts: vec![
         "muse.ai".to_string(),
@@ -187,7 +186,6 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "phone".to_string(),
           "apple".to_string(),
         ],
-        is_custom: false,
       },
       allowed_hosts: vec![
         "app.hark.com".to_string(),
@@ -216,7 +214,6 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "google".to_string(),
           "apple".to_string(),
         ],
-        is_custom: false,
       },
       allowed_hosts: vec![
         "cue.im".to_string(),
@@ -246,7 +243,6 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "douyin".to_string(),
           "cookie".to_string(),
         ],
-        is_custom: false,
       },
       allowed_hosts: vec![
         "doubao.com".to_string(),
@@ -282,7 +278,6 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "apple".to_string(),
           "cookie".to_string(),
         ],
-        is_custom: false,
       },
       allowed_hosts: vec![
         "chatgpt.com".to_string(),
