@@ -1,6 +1,7 @@
 use crate::platform::ImportedCookieSpec;
 use crate::storage::{
-  now_ms, AccountRecord, ExternalAgentRecord, GroupChatRecord,
+  now_ms, AccountRecord, CueDirectChatRecord, CustomProviderRecord, ExternalAgentRecord,
+  GroupChatRecord, PromptTemplate,
 };
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -49,6 +50,12 @@ pub struct SyncBundlePayload {
   pub group_chats: Vec<GroupChatRecord>,
   #[serde(default)]
   pub external_agents: Vec<ExternalAgentRecord>,
+  #[serde(default)]
+  pub cue_direct_chats: Vec<CueDirectChatRecord>,
+  #[serde(default)]
+  pub custom_providers: Vec<CustomProviderRecord>,
+  #[serde(default)]
+  pub prompt_templates: Vec<PromptTemplate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -470,7 +477,7 @@ pub fn parse_lan_target(
     addr_str = before_hash.trim().to_string();
   }
 
-  for prefix in ["genjudi-sync://", "maam-sync://", "http://", "https://"] {
+  for prefix in ["genjudi-sync://", "genjudi-sync://", "http://", "https://"] {
     if let Some(rest) = addr_str.strip_prefix(prefix) {
       addr_str = rest.to_string();
       break;
@@ -804,7 +811,7 @@ pub fn prepare_relay_drop(
 
 pub fn is_relay_sync_uri(raw: &str) -> bool {
   let trimmed = raw.trim();
-  trimmed.starts_with("genjudi-sync://relay/") || trimmed.starts_with("maam-sync://relay/")
+  trimmed.starts_with("genjudi-sync://relay/") || trimmed.starts_with("genjudi-sync://relay/")
 }
 
 pub fn parse_relay_target(
@@ -823,7 +830,7 @@ pub fn parse_relay_target(
 
   let rest = addr_str
     .strip_prefix("genjudi-sync://relay/")
-    .or_else(|| addr_str.strip_prefix("maam-sync://relay/"))
+    .or_else(|| addr_str.strip_prefix("genjudi-sync://relay/"))
     .ok_or_else(|| "中转同步串格式无效".to_string())?;
   let (id_part, query_part) = match rest.split_once('?') {
     Some((id, q)) => (id.trim(), Some(q.trim())),
@@ -905,8 +912,8 @@ async fn relay_http_request(
   #[cfg(desktop)]
   {
     let _ = app;
-    let client = reqwest::Client::builder()
-      .user_agent("Genjudi/0.4")
+    let client = crate::platform::new_reqwest_client_builder()
+      .user_agent("Genjudi/0.5")
       .https_only(true)
       .redirect(reqwest::redirect::Policy::none())
       .connect_timeout(Duration::from_secs(15))
@@ -1111,8 +1118,8 @@ async fn webdav_http_request(
   // 四端统一走 Rust 侧 reqwest：不接受系统级「全域明文 HTTP」放宽，只在
   // `normalize_webdav_target` 校验通过（HTTPS 或局域网/本机 HTTP）后发出请求。
   let _ = app;
-  let client = reqwest::Client::builder()
-    .user_agent("Genjudi/0.4")
+  let client = crate::platform::new_reqwest_client_builder()
+    .user_agent("Genjudi/0.5")
     .redirect(reqwest::redirect::Policy::none())
     .connect_timeout(Duration::from_secs(15))
     .timeout(Duration::from_secs(30))
@@ -1290,6 +1297,9 @@ mod tests {
         created_at_ms: 1700000000000,
         auto_alias: false,
         proxy_url: None,
+        proxy_via_relay: false,
+        proxy_pool_id: None,
+        proxy_pool_node_id: None,
         timezone: Some("America/New_York".to_string()),
         avatar_url: None,
         quota_text: None,
@@ -1298,10 +1308,16 @@ mod tests {
         auth_state: AuthState::Authenticated,
         cookie_expires_at_ms: None,
         cookie_session_only: false,
+        lightweight_chat: false,
+        cue_agents: Vec::new(),
+        active_cue_agent_uid: None,
       }],
       account_cookies: cookies,
       group_chats: Vec::new(),
       external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
     };
 
     let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");

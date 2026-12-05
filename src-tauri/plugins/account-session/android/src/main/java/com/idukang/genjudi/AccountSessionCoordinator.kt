@@ -16,6 +16,7 @@ data class AndroidAccountSessionSpec(
     val allowedHosts: List<String>,
     val timezone: String? = null,
     val timezoneInitScript: String? = null,
+    val proxyUrl: String? = null,
     val switchSeq: Long,
     val viewInstanceId: Long,
     val isColdStart: Boolean,
@@ -28,15 +29,27 @@ object AccountSessionCoordinator {
     @Volatile
     private var pluginInitialized: Boolean = false
     private var eventChannel: Channel? = null
+    private var pendingOAuthCallbackUrl: String? = null
     private var latestSwitchSeq: Long = 0L
     private var activeSpec: AndroidAccountSessionSpec? = null
     private var committedSpec: AndroidAccountSessionSpec? = null
     private var activityRef: WeakReference<AccountWebActivity>? = null
 
     fun setEventChannel(channel: Channel) {
+        val queuedUrl: String?
         synchronized(lock) {
             pluginInitialized = true
             eventChannel = channel
+            queuedUrl = pendingOAuthCallbackUrl
+            pendingOAuthCallbackUrl = null
+        }
+        if (!queuedUrl.isNullOrEmpty()) {
+            channel.send(
+                JSObject().apply {
+                    put("kind", "oauthCallback")
+                    put("url", queuedUrl)
+                },
+            )
         }
     }
 
@@ -233,7 +246,7 @@ object AccountSessionCoordinator {
         ch.send(obj)
     }
 
-    fun emitExternalAuthUnavailable(switchSeq: Long, viewInstanceId: Long, reason: String) {
+    fun emitExternalAuthUnavailable(switchSeq: Long, viewInstanceId: Long, reason: String, url: String? = null) {
         val ch = synchronized(lock) {
             if (!isCurrent(switchSeq, viewInstanceId)) return
             eventChannel
@@ -244,8 +257,26 @@ object AccountSessionCoordinator {
             put("switchSeq", switchSeq)
             put("viewInstanceId", viewInstanceId)
             put("reason", reason)
+            if (!url.isNullOrEmpty()) put("url", url)
         }
         ch.send(obj)
+    }
+
+    fun emitOAuthCallback(url: String) {
+        if (url.isBlank()) return
+        val ch = synchronized(lock) {
+            val existing = eventChannel
+            if (existing == null) {
+                pendingOAuthCallbackUrl = url
+            }
+            existing
+        } ?: return
+        ch.send(
+            JSObject().apply {
+                put("kind", "oauthCallback")
+                put("url", url)
+            },
+        )
     }
 
     private fun emitRecreateRequestedLocked(previousSwitchSeq: Long) {

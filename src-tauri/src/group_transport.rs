@@ -125,39 +125,37 @@ pub fn build_openai_endpoint(base_url: &str) -> String {
 }
 
 pub fn extract_openai_sse_delta(line: &str) -> Option<String> {
-  {
-    let trimmed = line.trim();
-    let payload = trimmed.strip_prefix("data:")?.trim();
-    if payload.is_empty() || payload == "[DONE]" {
-      return None;
-    }
-    let parsed: Value = serde_json::from_str(payload).ok()?;
-    let choice = parsed.get("choices")?.get(0)?;
-    if let Some(text) = choice
-      .get("delta")
-      .and_then(|d| d.get("content"))
-      .and_then(|v| v.as_str())
-    {
-      if !text.is_empty() {
-        return Some(text.to_string());
-      }
-    }
-    if let Some(text) = choice
-      .get("message")
-      .and_then(|m| m.get("content"))
-      .and_then(|v| v.as_str())
-    {
-      if !text.is_empty() {
-        return Some(text.to_string());
-      }
-    }
-    if let Some(text) = choice.get("text").and_then(|v| v.as_str()) {
-      if !text.is_empty() {
-        return Some(text.to_string());
-      }
-    }
-    None
+  let trimmed = line.trim();
+  let payload = trimmed.strip_prefix("data:")?.trim();
+  if payload.is_empty() || payload == "[DONE]" {
+    return None;
   }
+  let parsed: Value = serde_json::from_str(payload).ok()?;
+  let choice = parsed.get("choices")?.get(0)?;
+  if let Some(text) = choice
+    .get("delta")
+    .and_then(|d| d.get("content"))
+    .and_then(|v| v.as_str())
+  {
+    if !text.is_empty() {
+      return Some(text.to_string());
+    }
+  }
+  if let Some(text) = choice
+    .get("message")
+    .and_then(|m| m.get("content"))
+    .and_then(|v| v.as_str())
+  {
+    if !text.is_empty() {
+      return Some(text.to_string());
+    }
+  }
+  if let Some(text) = choice.get("text").and_then(|v| v.as_str()) {
+    if !text.is_empty() {
+      return Some(text.to_string());
+    }
+  }
+  None
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -184,7 +182,7 @@ where
   F: FnMut(String),
 {
   let endpoint = build_openai_endpoint(&agent.base_url);
-  let client = reqwest::Client::builder()
+  let client = crate::platform::new_reqwest_client_builder()
     .connect_timeout(Duration::from_secs(15))
     .timeout(Duration::from_secs(120))
     .build()

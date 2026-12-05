@@ -33,10 +33,47 @@ pub fn current_platform_name() -> &'static str {
 
 #[cfg(desktop)]
 pub fn open_external_browser(url: &str) -> Result<(), String> {
-  open::that_detached(url).map_err(|e| format!("打开系统浏览器失败: {e}"))
+  let clean = url.trim();
+  if clean.is_empty() {
+    return Err("目标链接为空".to_string());
+  }
+  #[cfg(target_os = "macos")]
+  {
+    let out = std::process::Command::new("/usr/bin/open")
+      .arg("-u")
+      .arg(clean)
+      .output();
+    match out {
+      Ok(o) if o.status.success() => return Ok(()),
+      Ok(o) => {
+        let out2 = std::process::Command::new("/usr/bin/open")
+          .arg(clean)
+          .output();
+        if matches!(out2, Ok(ref o2) if o2.status.success()) {
+          return Ok(());
+        }
+        let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
+        let out3 = std::process::Command::new("/usr/bin/osascript")
+          .arg("-e")
+          .arg(format!("open location \"{escaped}\""))
+          .output();
+        if matches!(out3, Ok(ref o3) if o3.status.success()) {
+          return Ok(());
+        }
+        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+          format!("打开系统浏览器失败 (exit {})", o.status)
+        } else {
+          format!("打开系统浏览器失败: {err}")
+        });
+      }
+      Err(_) => {}
+    }
+  }
+  open::that_detached(clean).map_err(|e| format!("打开系统浏览器失败: {e}"))
 }
 
-pub const SUPPORTS_ACCOUNT_PROXY: bool = cfg!(any(target_os = "macos", windows, target_os = "ios"));
+pub const SUPPORTS_ACCOUNT_PROXY: bool = true;
 
 pub fn parse_account_timezone(raw: &str) -> Result<Option<String>, String> {
   let trimmed = raw.trim();
@@ -332,14 +369,25 @@ pub fn parse_account_proxy(raw: &str) -> Result<Option<url::Url>, String> {
   if !SUPPORTS_ACCOUNT_PROXY {
     return Err("当前平台不支持账号代理".to_string());
   }
-  let invalid = || "请输入无认证的 HTTP CONNECT 代理地址（http://主机:端口）".to_string();
-  if !raw.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
-    || raw.bytes().any(|byte| byte.is_ascii_whitespace())
-  {
+  let invalid = || "请输入有效的代理地址（http:// 或 socks5://，支持 user:pass@主机:端口）".to_string();
+  if raw.bytes().any(|byte| byte.is_ascii_whitespace()) {
     return Err(invalid());
   }
-  let rest = &raw[7..];
-  let authority = rest.strip_suffix('/').unwrap_or(rest);
+  let scheme_len = if raw.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://")) {
+    7
+  } else if raw.get(..9).is_some_and(|prefix| prefix.eq_ignore_ascii_case("socks5://")) {
+    9
+  } else if raw.get(..10).is_some_and(|prefix| prefix.eq_ignore_ascii_case("socks5h://")) {
+    10
+  } else {
+    return Err(invalid());
+  };
+  let rest = &raw[scheme_len..];
+  let authority_with_auth = rest.strip_suffix('/').unwrap_or(rest);
+  let authority = authority_with_auth
+    .rsplit_once('@')
+    .map(|(_, host_port)| host_port)
+    .unwrap_or(authority_with_auth);
   let explicit_port = if let Some(after_bracket) = authority.strip_prefix('[') {
     after_bracket.split_once("]:").map(|(_, port)| port)
   } else {
@@ -351,12 +399,10 @@ pub fn parse_account_proxy(raw: &str) -> Result<Option<url::Url>, String> {
     return Err(invalid());
   }
   let parsed = url::Url::parse(raw).map_err(|_| invalid())?;
-  if parsed.scheme() != "http"
+  if !matches!(parsed.scheme(), "http" | "socks5" | "socks5h")
     || parsed.host().is_none()
     || !parsed.port_or_known_default().is_some_and(|port| port != 0)
-    || !parsed.username().is_empty()
-    || parsed.password().is_some()
-    || parsed.path() != "/"
+    || !matches!(parsed.path(), "" | "/")
     || parsed.query().is_some()
     || parsed.fragment().is_some()
   {
@@ -373,11 +419,87 @@ pub fn parse_account_proxy(raw: &str) -> Result<Option<url::Url>, String> {
   Ok(Some(parsed))
 }
 
+fn sanitize_proxy_session_part(raw: &str, fallback: &str) -> String {
+  let clean: String = raw
+    .trim()
+    .chars()
+    .map(|ch| {
+      if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+        ch
+      } else {
+        '_'
+      }
+    })
+    .collect();
+  let trimmed = clean.trim_matches('_');
+  if trimmed.is_empty() {
+    fallback.to_string()
+  } else {
+    trimmed.to_string()
+  }
+}
+
+pub fn resolve_proxy_url_template(
+  raw: &str,
+  provider_id: &str,
+  account_uuid: &str,
+  account_alias: Option<&str>,
+) -> String {
+  let restored = raw
+    .replace("%7B", "{")
+    .replace("%7b", "{")
+    .replace("%7D", "}")
+    .replace("%7d", "}");
+  if !restored.contains('{') {
+    return restored;
+  }
+  let prov = sanitize_proxy_session_part(&provider_id.to_ascii_lowercase(), "agent");
+  let uid = sanitize_proxy_session_part(account_uuid, "00000000");
+  let short_uid: String = uid.chars().filter(|c| *c != '-').take(8).collect();
+  let short_uid = if short_uid.is_empty() {
+    uid.clone()
+  } else {
+    short_uid
+  };
+  let account_slug = format!("{prov}.{short_uid}");
+  let alias_slug = account_alias
+    .map(|a| sanitize_proxy_session_part(a, &short_uid))
+    .unwrap_or_else(|| short_uid.clone());
+
+  restored
+    .replace("{account}", &account_slug)
+    .replace("{provider}", &prov)
+    .replace("{uuid}", &uid)
+    .replace("{short_uuid}", &short_uid)
+    .replace("{alias}", &alias_slug)
+}
+
+fn unescape_template_braces(s: &str) -> String {
+  s.replace("%7B", "{")
+    .replace("%7b", "{")
+    .replace("%7D", "}")
+    .replace("%7d", "}")
+}
+
 #[allow(dead_code)]
 pub fn format_account_proxy(proxy: &url::Url) -> String {
-  let host = proxy.host_str().expect("validated HTTP proxy host");
-  let port = proxy.port_or_known_default().expect("validated HTTP proxy port");
-  format!("http://{host}:{port}")
+  let scheme = match proxy.scheme() {
+    "socks5" | "socks5h" => "socks5",
+    _ => "http",
+  };
+  let host = proxy.host_str().expect("validated proxy host");
+  let port = proxy.port_or_known_default().expect("validated proxy port");
+  if !proxy.username().is_empty() || proxy.password().is_some() {
+    let user = unescape_template_braces(proxy.username());
+    if let Some(pass) = proxy.password() {
+      let pass = unescape_template_braces(pass);
+      format!("{scheme}://{user}:{pass}@{host}:{port}")
+    } else {
+      format!("{scheme}://{user}@{host}:{port}")
+    }
+  } else {
+    format!("{scheme}://{host}:{port}")
+  }
 }
 
 #[cfg(windows)]
@@ -399,10 +521,11 @@ pub fn with_windows_account_proxy(
     return Ok(builder);
   };
   check_windows_proxy_overrides(app_id)?;
-  Ok(if proxy.port().is_some() {
-    builder.proxy_url(proxy.clone())
+  let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy)?;
+  Ok(if effective.port().is_some() {
+    builder.proxy_url(effective)
   } else {
-    builder.additional_browser_args(&windows_proxy_browser_args(proxy))
+    builder.additional_browser_args(&windows_proxy_browser_args(&effective))
   })
 }
 
@@ -609,11 +732,15 @@ pub async fn configure_desktop_proxy(
 ) -> Result<(), String> {
   use objc2_web_kit::WKWebView;
 
+  let resolved_proxy = proxy_url
+    .as_ref()
+    .map(crate::proxy_bridge::resolve_local_http_proxy)
+    .transpose()?;
   let (sender, receiver) = tokio::sync::oneshot::channel();
   webview
     .with_webview(move |platform_view| unsafe {
       let view: &WKWebView = &*platform_view.inner().cast();
-      let result = apply_macos_proxy_to_wkwebview(view, proxy_url.as_ref());
+      let result = apply_macos_proxy_to_wkwebview(view, resolved_proxy.as_ref());
       let _ = sender.send(result);
     })
     .map_err(|err| format!("访问 macOS WebView 失败: {err}"))?;
@@ -788,6 +915,40 @@ pub fn raise_macos_webview_to_front(webview: &tauri::Webview) {
   });
 }
 
+#[cfg(windows)]
+pub fn raise_windows_webview_to_front(webview: &tauri::Webview) {
+  let _ = webview.with_webview(|platform_wv| unsafe {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+      SetWindowPos, HWND_TOP, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+      SWP_NOSIZE,
+    };
+
+    let mut hwnd = HWND::default();
+    if platform_wv.controller().ParentWindow(&mut hwnd).is_ok() && !hwnd.is_invalid() {
+      let _ = SetWindowPos(
+        hwnd,
+        Some(HWND_TOP),
+        0,
+        0,
+        0,
+        0,
+        SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_NOSIZE,
+      );
+    }
+  });
+}
+
+#[cfg(desktop)]
+pub fn raise_desktop_webview_to_front(webview: &tauri::Webview) {
+  #[cfg(target_os = "macos")]
+  raise_macos_webview_to_front(webview);
+  #[cfg(windows)]
+  raise_windows_webview_to_front(webview);
+  #[cfg(not(any(target_os = "macos", windows)))]
+  let _ = webview;
+}
+
 #[cfg(target_os = "macos")]
 pub async fn is_macos_webview_loading(webview: &tauri::Webview) -> bool {
   let (tx, rx) = tokio::sync::oneshot::channel();
@@ -907,13 +1068,16 @@ pub fn verify_desktop_profile_binding(
     let res = webview
       .with_webview(move |platform_wv| unsafe {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
-          ICoreWebView2Environment7, ICoreWebView2_2,
+          ICoreWebView2Controller4, ICoreWebView2Environment7, ICoreWebView2_2,
         };
         use windows::core::Interface;
 
         let check = (|| -> Result<(), String> {
-          let core = platform_wv
-            .controller()
+          let controller = platform_wv.controller();
+          if let Ok(controller4) = controller.cast::<ICoreWebView2Controller4>() {
+            let _ = controller4.SetAllowExternalDrop(true);
+          }
+          let core = controller
             .CoreWebView2()
             .map_err(|e| format!("获取 CoreWebView2 失败: {e}"))?;
           let core2: ICoreWebView2_2 = core
@@ -1304,10 +1468,133 @@ pub async fn read_macos_cookies_for_url(
           let _ = sender.send(Ok((header, summary)));
         }
       });
-      unsafe { store.httpCookieStore().getAllCookies(&callback) };
+  unsafe { store.httpCookieStore().getAllCookies(&callback) };
     })
     .map_err(|_| "读取账号 Cookie 失败".to_string())?;
   receiver.await.map_err(|_| "读取账号 Cookie 中断".to_string())?
+}
+
+#[cfg(target_os = "macos")]
+pub async fn write_macos_cookies_to_store(
+  app: &tauri::AppHandle,
+  uuid: Uuid,
+  specs: &[ImportedCookieSpec],
+) -> Result<(), String> {
+  use objc2::runtime::AnyObject;
+  use objc2::{AnyThread, MainThreadMarker};
+  use objc2_foundation::{
+    ns_string, NSArray, NSDate, NSHTTPCookie, NSHTTPCookieDomain, NSHTTPCookieExpires,
+    NSHTTPCookieName, NSHTTPCookiePath, NSHTTPCookiePropertyKey, NSHTTPCookieSameSiteLax,
+    NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict, NSHTTPCookieSecure,
+    NSHTTPCookieValue, NSMutableDictionary, NSString, NSUUID,
+  };
+  use objc2_web_kit::WKWebsiteDataStore;
+  use std::cell::RefCell;
+  use std::ptr::NonNull;
+
+  if specs.is_empty() {
+    return Ok(());
+  }
+  let specs_owned = specs.to_vec();
+  let (sender, receiver) = tokio::sync::oneshot::channel();
+  app
+    .run_on_main_thread(move || {
+      let identifier = NSString::from_str(&uuid.to_string());
+      let Some(identifier) = NSUUID::initWithUUIDString(NSUUID::alloc(), &identifier) else {
+        let _ = sender.send(Err("账号资料标识无效".to_string()));
+        return;
+      };
+      let Some(main_thread) = MainThreadMarker::new() else {
+        let _ = sender.send(Err("写入账号 Cookie 失败".to_string()));
+        return;
+      };
+      let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, main_thread) };
+      let cookie_store = unsafe { store.httpCookieStore() };
+
+      let mut ns_cookies = Vec::with_capacity(specs_owned.len());
+      let mut replace_conflicts: Vec<(String, String)> = Vec::new();
+      for spec in &specs_owned {
+        let name = NSString::from_str(&spec.name);
+        let value = NSString::from_str(&spec.value);
+        let path = NSString::from_str(&spec.path);
+        let domain = NSString::from_str(&spec.domain);
+        if let Some(bare) = spec.domain.strip_prefix('.') {
+          replace_conflicts.push((spec.name.clone(), bare.to_ascii_lowercase()));
+        } else {
+          replace_conflicts.push((spec.name.clone(), format!(".{}", spec.domain.to_ascii_lowercase())));
+        }
+
+        let props: objc2::rc::Retained<NSMutableDictionary<NSHTTPCookiePropertyKey, AnyObject>> =
+          unsafe {
+            NSMutableDictionary::from_slices(
+              &[
+                NSHTTPCookieName,
+                NSHTTPCookieValue,
+                NSHTTPCookiePath,
+                NSHTTPCookieDomain,
+              ],
+              &[&*name, &*value, &*path, &*domain],
+            )
+          };
+        let ttl = spec
+          .max_age_secs
+          .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
+          .clamp(60, 365 * 86_400);
+        let expires_date = NSDate::dateWithTimeIntervalSinceNow(ttl as f64);
+        unsafe {
+          props.insert(NSHTTPCookieExpires, &*expires_date);
+          if spec.secure {
+            props.insert(NSHTTPCookieSecure, ns_string!("TRUE"));
+          }
+          if spec.http_only {
+            props.insert(ns_string!("HttpOnly"), ns_string!("TRUE"));
+          }
+          if let Some(ss) = spec.same_site.as_deref() {
+            match ss {
+              "lax" => props.insert(NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteLax),
+              "strict" => props.insert(NSHTTPCookieSameSitePolicy, NSHTTPCookieSameSiteStrict),
+              _ => {}
+            }
+          }
+        }
+        let Some(ck) = (unsafe { NSHTTPCookie::cookieWithProperties(&props) }) else {
+          eprintln!("[cookie-import] macOS cookieWithProperties skipped: {} ({})", spec.name, spec.domain);
+          continue;
+        };
+        ns_cookies.push(ck);
+      }
+
+      if ns_cookies.is_empty() {
+        let _ = sender.send(Err("未能构造有效的 macOS Cookie，请检查粘贴格式".to_string()));
+        return;
+      }
+
+      let ns_array = NSArray::from_retained_slice(&ns_cookies);
+      let sender_cell = RefCell::new(Some(sender));
+      let cookie_store_for_set = cookie_store.clone();
+      let set_all_cb = block2::RcBlock::new(move |existing: NonNull<NSArray<NSHTTPCookie>>| {
+        for old in unsafe { existing.as_ref() }.to_vec() {
+          let old_name = old.name().to_string();
+          let old_dom = old.domain().to_string().to_ascii_lowercase();
+          if replace_conflicts
+            .iter()
+            .any(|(n, conflict_dom)| n == &old_name && &old_dom == conflict_dom)
+          {
+            unsafe { cookie_store_for_set.deleteCookie_completionHandler(&old, None) };
+          }
+        }
+        let sender_done = RefCell::new(sender_cell.borrow_mut().take());
+        let done_cb = block2::RcBlock::new(move || {
+          if let Some(tx) = sender_done.borrow_mut().take() {
+            let _ = tx.send(Ok(()));
+          }
+        });
+        unsafe { cookie_store_for_set.setCookies_completionHandler(&ns_array, Some(&done_cb)) };
+      });
+      unsafe { cookie_store.getAllCookies(&set_all_cb) };
+    })
+    .map_err(|_| "写入账号 Cookie 失败".to_string())?;
+  receiver.await.map_err(|_| "写入账号 Cookie 中断".to_string())?
 }
 
 #[cfg(target_os = "macos")]
@@ -1378,6 +1665,13 @@ pub async fn read_macos_cookie_specs_for_hosts(
           let path = cookie.path().to_string();
           let max_age_secs = expires_at_ms
             .map(|exp| ((exp.saturating_sub(now_ms)) / 1000).clamp(1, 365 * 86_400) as i64);
+          let same_site = cookie.sameSitePolicy().and_then(|policy| {
+            match policy.to_string().to_ascii_lowercase().as_str() {
+              "lax" => Some("lax".to_string()),
+              "strict" => Some("strict".to_string()),
+              _ => None,
+            }
+          });
           out.push(ImportedCookieSpec {
             name,
             value,
@@ -1389,7 +1683,7 @@ pub async fn read_macos_cookie_specs_for_hosts(
             path: if path.is_empty() { "/".to_string() } else { path },
             secure: cookie.isSecure(),
             http_only: cookie.isHTTPOnly(),
-            same_site: None,
+            same_site,
             max_age_secs,
           });
         }
@@ -1397,7 +1691,7 @@ pub async fn read_macos_cookie_specs_for_hosts(
           let _ = sender.send(Ok(out));
         }
       });
-      unsafe { store.httpCookieStore().getAllCookies(&callback) };
+  unsafe { store.httpCookieStore().getAllCookies(&callback) };
     })
     .map_err(|_| "读取账号 Cookie 失败".to_string())?;
   receiver.await.map_err(|_| "读取账号 Cookie 中断".to_string())?
@@ -1428,6 +1722,8 @@ pub async fn write_cookie_clipboard(app: &tauri::AppHandle, header: String) -> R
   receiver.await.map_err(|_| "写入系统剪贴板中断".to_string())?
 }
 
+const SESSION_COOKIE_FALLBACK_MAX_AGE_SECS: i64 = 7 * 86_400;
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportedCookieSpec {
@@ -1451,6 +1747,60 @@ fn normalize_same_site(raw: Option<&str>) -> Option<String> {
   }
 }
 
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+  let y = y - i64::from(m <= 2);
+  let era = if y >= 0 { y } else { y - 399 } / 400;
+  let yoe = y - era * 400;
+  let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  era * 146_097 + doe - 719_468
+}
+
+fn parse_iso8601_utc_secs(raw: &str) -> Option<i64> {
+  let s = raw.trim();
+  let (date_part, rest) = s.split_once('T')?;
+  let mut dp = date_part.split('-');
+  let y = dp.next()?.parse::<i64>().ok()?;
+  let m = dp.next()?.parse::<i64>().ok()?;
+  let d = dp.next()?.parse::<i64>().ok()?;
+  if dp.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    return None;
+  }
+  let time_core = rest.trim_end_matches('Z').split(['+', '-', '.']).next()?;
+  let mut tp = time_core.split(':');
+  let hh = tp.next()?.parse::<i64>().ok()?;
+  let mm = tp.next()?.parse::<i64>().ok()?;
+  let ss = tp.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+  if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=60).contains(&ss) {
+    return None;
+  }
+  Some(days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+fn parse_cookie_expiry_secs(val: &serde_json::Value) -> Option<i64> {
+  if let Some(raw_exp) = val.as_f64().filter(|n| n.is_finite() && *n > 0.0) {
+    return Some(if raw_exp > 1_000_000_000_000.0 {
+      (raw_exp / 1000.0) as i64
+    } else {
+      raw_exp as i64
+    });
+  }
+  if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Ok(raw_exp) = s.parse::<f64>() {
+      if raw_exp.is_finite() && raw_exp > 0.0 {
+        return Some(if raw_exp > 1_000_000_000_000.0 {
+          (raw_exp / 1000.0) as i64
+        } else {
+          raw_exp as i64
+        });
+      }
+    }
+    return parse_iso8601_utc_secs(s);
+  }
+  None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_validated_imported_cookie(
   out: &mut Vec<ImportedCookieSpec>,
   seen: &mut std::collections::HashMap<(String, String, String), usize>,
@@ -1459,6 +1809,7 @@ fn push_validated_imported_cookie(
   raw_name: &str,
   raw_value: &str,
   raw_domain: Option<&str>,
+  force_domain_cookie: bool,
   raw_path: Option<&str>,
   mut secure: bool,
   http_only: bool,
@@ -1502,12 +1853,26 @@ fn push_validated_imported_cookie(
     format!("/{raw_p}")
   };
 
+  if same_site.as_deref() == Some("none") {
+    secure = true;
+  }
+
   if name.starts_with("__Host-") {
     domain = check_host.to_string();
     path = "/".to_string();
     secure = true;
-  } else if name.starts_with("__Secure-") {
-    secure = true;
+  } else {
+    if (force_domain_cookie && !domain.starts_with('.'))
+      || (raw_domain.is_some()
+        && !domain.starts_with('.')
+        && !check_host.eq_ignore_ascii_case(&default_clean)
+        && crate::providers::host_matches(&default_clean, check_host))
+    {
+      domain = format!(".{check_host}");
+    }
+    if name.starts_with("__Secure-") {
+      secure = true;
+    }
   }
 
   let spec = ImportedCookieSpec {
@@ -1528,6 +1893,34 @@ fn push_validated_imported_cookie(
     seen.insert(key, idx);
     out.push(spec);
   }
+}
+
+pub fn format_exported_cookies_json(specs: &[ImportedCookieSpec], now_secs: i64) -> String {
+  let items: Vec<serde_json::Value> = specs
+    .iter()
+    .map(|spec| {
+      let mut obj = serde_json::Map::new();
+      obj.insert("name".to_string(), serde_json::Value::from(spec.name.clone()));
+      obj.insert("value".to_string(), serde_json::Value::from(spec.value.clone()));
+      obj.insert("domain".to_string(), serde_json::Value::from(spec.domain.clone()));
+      obj.insert(
+        "hostOnly".to_string(),
+        serde_json::Value::from(!spec.domain.starts_with('.')),
+      );
+      obj.insert("path".to_string(), serde_json::Value::from(spec.path.clone()));
+      obj.insert("secure".to_string(), serde_json::Value::from(spec.secure));
+      obj.insert("httpOnly".to_string(), serde_json::Value::from(spec.http_only));
+      if let Some(ref ss) = spec.same_site {
+        let mapped = if ss == "none" { "no_restriction" } else { ss.as_str() };
+        obj.insert("sameSite".to_string(), serde_json::Value::from(mapped));
+      }
+      if let Some(max_age) = spec.max_age_secs {
+        obj.insert("expirationDate".to_string(), serde_json::Value::from(now_secs + max_age));
+      }
+      serde_json::Value::Object(obj)
+    })
+    .collect();
+  serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string())
 }
 
 pub fn parse_imported_cookies(
@@ -1564,16 +1957,11 @@ pub fn parse_imported_cookies(
       let Some(value) = obj.get("value").and_then(|v| v.as_str()) else {
         continue;
       };
-      let exp_num = obj
+      let exp_val = obj
         .get("expirationDate")
         .or_else(|| obj.get("expires"))
-        .and_then(|v| v.as_f64());
-      let max_age_secs = if let Some(raw_exp) = exp_num.filter(|n| n.is_finite() && *n > 0.0) {
-        let exp_secs = if raw_exp > 1_000_000_000_000.0 {
-          (raw_exp / 1000.0) as i64
-        } else {
-          raw_exp as i64
-        };
+        .or_else(|| obj.get("expiry"));
+      let max_age_secs = if let Some(exp_secs) = exp_val.and_then(parse_cookie_expiry_secs) {
         if exp_secs <= now_secs {
           continue;
         }
@@ -1582,6 +1970,11 @@ pub fn parse_imported_cookies(
         None
       };
       let domain = obj.get("domain").and_then(|v| v.as_str());
+      let force_domain_cookie = obj
+        .get("hostOnly")
+        .or_else(|| obj.get("host_only"))
+        .and_then(|v| v.as_bool())
+        == Some(false);
       let path = obj.get("path").and_then(|v| v.as_str());
       let secure = obj.get("secure").and_then(|v| v.as_bool()).unwrap_or(true);
       let http_only = obj
@@ -1603,6 +1996,7 @@ pub fn parse_imported_cookies(
         name,
         value,
         domain,
+        force_domain_cookie,
         path,
         secure,
         http_only,
@@ -1642,6 +2036,7 @@ pub fn parse_imported_cookies(
           continue;
         }
         let domain = parts[0].trim();
+        let force_domain_cookie = parts[1].trim().eq_ignore_ascii_case("true");
         let path = parts[2].trim();
         let secure = parts[3].trim().eq_ignore_ascii_case("true") || parts[3].trim() == "1";
         let expiry = parts[4].trim().parse::<i64>().unwrap_or(0);
@@ -1663,6 +2058,7 @@ pub fn parse_imported_cookies(
           name,
           value,
           Some(domain),
+          force_domain_cookie,
           Some(path),
           secure,
           http_only,
@@ -1682,6 +2078,21 @@ pub fn parse_imported_cookies(
         let Some((raw_name, raw_val)) = s.split_once('=') else {
           continue;
         };
+        let name_low = raw_name.trim().to_ascii_lowercase();
+        if matches!(
+          name_low.as_str(),
+          "path"
+            | "domain"
+            | "expires"
+            | "max-age"
+            | "samesite"
+            | "priority"
+            | "partitioned"
+            | "version"
+            | "comment"
+        ) {
+          continue;
+        }
         push_validated_imported_cookie(
           &mut out,
           &mut seen,
@@ -1690,6 +2101,7 @@ pub fn parse_imported_cookies(
           raw_name,
           raw_val.trim(),
           None,
+          false,
           Some("/"),
           true,
           false,
@@ -1765,6 +2177,9 @@ fn is_provider_identity_email(email: &str) -> bool {
   lower.ends_with("@muse.ai")
     || lower.ends_with("@mail.muse.ai")
     || lower.ends_with("@hark.com")
+    || lower.ends_with("@cue.im")
+    || lower.ends_with("@manus.im")
+    || lower.ends_with("@doubao.com")
     || lower.ends_with("@meta.com")
     || lower.ends_with("@facebook.com")
 }
@@ -1941,13 +2356,15 @@ pub fn extract_identity_hint_from_cookies(specs: &[ImportedCookieSpec]) -> Optio
 }
 
 #[cfg(desktop)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn imported_cookie_to_tauri(
   spec: &ImportedCookieSpec,
 ) -> Result<tauri::webview::Cookie<'static>, String> {
-  let mut template = format!("k=v; Domain={}; Path={}", spec.domain, spec.path);
-  if let Some(max_age) = spec.max_age_secs {
-    template.push_str(&format!("; Max-Age={max_age}"));
-  }
+  let max_age = spec
+    .max_age_secs
+    .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
+    .clamp(60, 365 * 86_400);
+  let mut template = format!("k=v; Domain={}; Path={}; Max-Age={max_age}", spec.domain, spec.path);
   if spec.secure {
     template.push_str("; Secure");
   }
@@ -1971,14 +2388,15 @@ pub fn imported_cookie_to_tauri(
 
 #[cfg_attr(not(mobile), allow(dead_code))]
 pub fn imported_cookie_to_set_cookie_header(spec: &ImportedCookieSpec) -> String {
+  let max_age = spec
+    .max_age_secs
+    .unwrap_or(SESSION_COOKIE_FALLBACK_MAX_AGE_SECS)
+    .clamp(60, 365 * 86_400);
   let mut header = format!("{}={}", spec.name, spec.value);
-  if !spec.name.starts_with("__Host-") {
+  if !spec.name.starts_with("__Host-") && spec.domain.starts_with('.') {
     header.push_str(&format!("; Domain={}", spec.domain));
   }
-  header.push_str(&format!("; Path={}", spec.path));
-  if let Some(max_age) = spec.max_age_secs {
-    header.push_str(&format!("; Max-Age={max_age}"));
-  }
+  header.push_str(&format!("; Path={}; Max-Age={max_age}", spec.path));
   if spec.secure {
     header.push_str("; Secure");
   }
@@ -2074,14 +2492,699 @@ pub async fn delete_desktop_profile(
   }
 }
 
+#[cfg(desktop)]
+static CUE_CALLBACK_SERVER_ONCE: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+#[cfg(any(desktop, target_os = "android"))]
+static HARK_CALLBACK_SERVER_ONCE: tokio::sync::OnceCell<u16> = tokio::sync::OnceCell::const_new();
+
+#[cfg(desktop)]
+fn cue_callback_port_file(app_data_dir: &Path) -> std::path::PathBuf {
+  app_data_dir.join("cue-callback-port")
+}
+
+#[cfg(desktop)]
+fn cue_callback_pid_file(app_data_dir: &Path) -> std::path::PathBuf {
+  app_data_dir.join("cue-callback-pid")
+}
+
+#[cfg(desktop)]
+fn cue_callback_app_file(app_data_dir: &Path) -> std::path::PathBuf {
+  app_data_dir.join("cue-callback-app")
+}
+
+#[cfg(target_os = "macos")]
+fn find_macos_app_bundle_for_current_exe() -> Option<std::path::PathBuf> {
+  let exe = std::env::current_exe().ok()?;
+  for ancestor in exe.ancestors() {
+    if ancestor
+      .extension()
+      .and_then(|e| e.to_str())
+      .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    {
+      return Some(ancestor.to_path_buf());
+    }
+  }
+  None
+}
+
+#[cfg(desktop)]
+pub fn focus_main_window(app: &tauri::AppHandle) {
+  use tauri::Manager;
+  #[cfg(target_os = "macos")]
+  {
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+      let activate_once = |app_ref: &tauri::AppHandle| {
+        if let Some(bundle) = find_macos_app_bundle_for_current_exe() {
+          let _ = std::process::Command::new("/usr/bin/open")
+            .arg("-a")
+            .arg(&bundle)
+            .output();
+        }
+        let pid = std::process::id();
+        let script = format!(
+          "tell application \"System Events\" to set frontmost of first application process whose unix id is {pid} to true"
+        );
+        let _ = std::process::Command::new("/usr/bin/osascript")
+          .args(["-e", &script])
+          .output();
+        let app_ui = app_ref.clone();
+        let _ = app_ref.run_on_main_thread(move || {
+          unsafe {
+            use objc2::msg_send;
+            use objc2::runtime::{AnyClass, AnyObject, Bool};
+            if let Some(cls) = AnyClass::get(c"NSRunningApplication") {
+              let current: *mut AnyObject = msg_send![cls, currentApplication];
+              if !current.is_null() {
+                let _: Bool = msg_send![current, activateWithOptions: 3usize];
+              }
+            }
+            if let Some(ns_app_cls) = AnyClass::get(c"NSApplication") {
+              let shared: *mut AnyObject = msg_send![ns_app_cls, sharedApplication];
+              if !shared.is_null() {
+                let _: () = msg_send![shared, activateIgnoringOtherApps: Bool::YES];
+              }
+            }
+          }
+          if let Some(win) = app_ui.get_window("main") {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+          }
+        });
+      };
+      activate_once(&app_handle);
+      std::thread::sleep(std::time::Duration::from_millis(220));
+      activate_once(&app_handle);
+    });
+  }
+  #[cfg(not(target_os = "macos"))]
+  {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+      if let Some(win) = app_handle.get_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+      }
+    });
+  }
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), String> {
+  const RELAY_MARKER: &str = "v4";
+  let lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+  let _ = std::fs::create_dir_all(app_data_dir);
+
+  for legacy_name in ["DiehaoRelay.app", "CueLoginRelay.app"] {
+    let legacy = app_data_dir.join(legacy_name);
+    if legacy.exists() {
+      let _ = std::process::Command::new(lsreg)
+        .args(["-u"])
+        .arg(&legacy)
+        .output();
+      let _ = std::fs::remove_dir_all(&legacy);
+    }
+  }
+
+  let relay_dir = app_data_dir.join("cue-relay");
+  let _ = std::fs::create_dir_all(&relay_dir);
+  let relay_app = relay_dir.join("昆仑.app");
+  let plist_path = relay_app.join("Contents/Info.plist");
+  let marker_path = relay_app.join("Contents/Resources/relay-version");
+  if relay_app.exists()
+    && plist_path.exists()
+    && std::fs::read_to_string(&marker_path).ok().as_deref() == Some(RELAY_MARKER)
+  {
+    return Ok(());
+  }
+
+  let _ = std::fs::remove_dir_all(&relay_app);
+  let script = concat!(
+    "on open location this_URL\n",
+    "  set dataDir to POSIX path of (path to me) & \"../../\"\n",
+    "  set portFile to dataDir & \"cue-callback-port\"\n",
+    "  set pidFile to dataDir & \"cue-callback-pid\"\n",
+    "  set appFile to dataDir & \"cue-callback-app\"\n",
+    "  do shell script \"PORT=$(/bin/cat \" & quoted form of portFile & \" 2>/dev/null); ",
+    "if [ -n \\\"$PORT\\\" ]; then /usr/bin/curl --noproxy '*' -sS --max-time 3 -G --data-urlencode \" & ",
+    "quoted form of (\"url=\" & this_URL) & ",
+    "\" \\\"http://127.0.0.1:$PORT/cue-callback\\\" >/dev/null 2>&1; fi; ",
+    "APP_PATH=$(/bin/cat \" & quoted form of appFile & \" 2>/dev/null); ",
+    "if [ -n \\\"$APP_PATH\\\" ] && [ -d \\\"$APP_PATH\\\" ]; then /usr/bin/open -a \\\"$APP_PATH\\\" >/dev/null 2>&1; ",
+    "else TPID=$(/bin/cat \" & quoted form of pidFile & \" 2>/dev/null); ",
+    "if [ -n \\\"$TPID\\\" ]; then /usr/bin/osascript -e \\\"tell application \\\\\\\"System Events\\\\\\\" to set frontmost of first application process whose unix id is $TPID to true\\\" >/dev/null 2>&1; fi; fi\"\n",
+    "end open location\n",
+  );
+
+  let out = std::process::Command::new("/usr/bin/osacompile")
+    .arg("-o")
+    .arg(&relay_app)
+    .arg("-e")
+    .arg(script)
+    .output()
+    .map_err(|e| format!("初始化 Cue 回调组件失败: {e}"))?;
+  if !out.status.success() {
+    let err = String::from_utf8_lossy(&out.stderr);
+    return Err(format!("编译 Cue 回调组件失败: {}", err.trim()));
+  }
+
+  let url_types_json =
+    r#"[{"CFBundleURLName":"Cue Auth Callback","CFBundleURLSchemes":["cuedev"]}]"#;
+  let plutil_args: [&[&str]; 5] = [
+    &["-replace", "CFBundleIdentifier", "-string", "com.idukang.genjudi.cue-relay"],
+    &["-replace", "CFBundleName", "-string", "昆仑"],
+    &["-replace", "CFBundleDisplayName", "-string", "昆仑"],
+    &["-replace", "LSUIElement", "-bool", "true"],
+    &["-replace", "CFBundleURLTypes", "-json", url_types_json],
+  ];
+  for args in plutil_args {
+    let res = std::process::Command::new("/usr/bin/plutil")
+      .args(args)
+      .arg(&plist_path)
+      .output()
+      .map_err(|e| format!("配置 Cue 回调 Info.plist 失败: {e}"))?;
+    if !res.status.success() {
+      let err = String::from_utf8_lossy(&res.stderr);
+      return Err(format!("更新 Cue 回调 Info.plist 失败: {}", err.trim()));
+    }
+  }
+
+  let sign = std::process::Command::new("/usr/bin/codesign")
+    .args(["--force", "--deep", "--sign", "-"])
+    .arg(&relay_app)
+    .output()
+    .map_err(|e| format!("签名 Cue 回调组件失败: {e}"))?;
+  if !sign.status.success() {
+    let err = String::from_utf8_lossy(&sign.stderr);
+    return Err(format!("签名 Cue 回调组件失败: {}", err.trim()));
+  }
+
+  let reg = std::process::Command::new(lsreg)
+    .args(["-R", "-f"])
+    .arg(&relay_app)
+    .output()
+    .map_err(|e| format!("注册 Cue 回调协议失败: {e}"))?;
+  if !reg.status.success() {
+    let err = String::from_utf8_lossy(&reg.stderr);
+    return Err(format!("注册 cuedev:// 协议失败: {}", err.trim()));
+  }
+
+  let _ = std::fs::create_dir_all(relay_app.join("Contents/Resources"));
+  let _ = std::fs::write(&marker_path, RELAY_MARKER);
+  Ok(())
+}
+
 #[cfg(windows)]
-pub fn lock_windows_manager_webview_zoom(webview: &tauri::Webview) {
-  let _ = webview.with_webview(|pwv| unsafe {
+fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), String> {
+  use std::os::windows::process::CommandExt;
+
+  const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+  let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
+  let cmd_val = format!("\"{}\" --cue-callback \"%1\"", exe.display());
+
+  let cmds: [&[&str]; 3] = [
+    &["add", r"HKCU\Software\Classes\cuedev", "/ve", "/d", "URL:Cue Auth Callback", "/f"],
+    &["add", r"HKCU\Software\Classes\cuedev", "/v", "URL Protocol", "/t", "REG_SZ", "/d", "", "/f"],
+    &["add", r"HKCU\Software\Classes\cuedev\shell\open\command", "/ve", "/d", &cmd_val, "/f"],
+  ];
+  for args in cmds {
+    let out = std::process::Command::new("reg.exe")
+      .creation_flags(CREATE_NO_WINDOW)
+      .args(args)
+      .output()
+      .map_err(|e| format!("注册 Windows 协议处理器失败: {e}"))?;
+    if !out.status.success() {
+      let err = String::from_utf8_lossy(&out.stderr);
+      return Err(format!("写入 cuedev:// 注册表失败: {}", err.trim()));
+    }
+  }
+  Ok(())
+}
+
+#[cfg(all(desktop, not(any(target_os = "macos", windows))))]
+fn ensure_cue_callback_scheme_registered(_app_data_dir: &Path) -> Result<(), String> {
+  Err("当前桌面环境暂不支持自动回调，请点击「仅打开系统浏览器」后粘贴凭据".to_string())
+}
+
+#[cfg(desktop)]
+fn parse_cue_callback_request_url(req_head: &str) -> Option<String> {
+  let first_line = req_head.lines().next()?.trim();
+  let mut parts = first_line.split_whitespace();
+  let method = parts.next()?;
+  let target = parts.next()?;
+  if !method.eq_ignore_ascii_case("GET") {
+    return None;
+  }
+  let parsed = url::Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
+  if parsed.path() != "/cue-callback" {
+    return None;
+  }
+  parsed
+    .query_pairs()
+    .find(|(k, _)| k == "url")
+    .map(|(_, v)| v.into_owned())
+}
+
+#[cfg(desktop)]
+pub async fn ensure_cue_callback_listener<F, Fut>(
+  app_data_dir: &Path,
+  on_callback: F,
+) -> Result<(), String>
+where
+  F: Fn(String) -> Fut + Send + Sync + 'static,
+  Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let data_dir = app_data_dir.to_path_buf();
+  let callback_handler = std::sync::Arc::new(on_callback);
+  CUE_CALLBACK_SERVER_ONCE
+    .get_or_try_init(|| async move {
+      ensure_cue_callback_scheme_registered(&data_dir)?;
+      let _ = std::fs::create_dir_all(&data_dir);
+      let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("启动 Cue 本地回调服务失败: {e}"))?;
+      let port = listener
+        .local_addr()
+        .map_err(|e| format!("读取本地回调端口失败: {e}"))?
+        .port();
+      let port_file = cue_callback_port_file(&data_dir);
+      std::fs::write(&port_file, port.to_string())
+        .map_err(|e| format!("写入回调端口失败: {e}"))?;
+      let _ = std::fs::write(cue_callback_pid_file(&data_dir), std::process::id().to_string());
+      #[cfg(target_os = "macos")]
+      {
+        let app_file = cue_callback_app_file(&data_dir);
+        if let Some(bundle) = find_macos_app_bundle_for_current_exe() {
+          let _ = std::fs::write(&app_file, bundle.to_string_lossy().as_bytes());
+        } else {
+          let _ = std::fs::remove_file(&app_file);
+        }
+      }
+
+      tauri::async_runtime::spawn(async move {
+        loop {
+          let Ok((mut socket, _)) = listener.accept().await else {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            continue;
+          };
+          let handler = callback_handler.clone();
+          tauri::async_runtime::spawn(async move {
+            let mut buf = [0u8; 16384];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+              return;
+            }
+            let req_head = String::from_utf8_lossy(&buf[..n]);
+            let Some(callback_url) = parse_cue_callback_request_url(&req_head) else {
+              let _ = socket
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+              return;
+            };
+            if crate::protocol_cue::extract_cue_callback_token(&callback_url, None).is_err() {
+              let _ = socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+              return;
+            }
+            let _ = socket
+              .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+              .await;
+            handler(callback_url).await;
+          });
+        }
+      });
+      Ok(())
+    })
+    .await
+    .map(|_| ())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HarkOAuthCallbackPayload {
+  pub nonce: Option<String>,
+  pub code: Option<String>,
+  pub region: Option<String>,
+  pub cookie: Option<String>,
+  pub error: Option<String>,
+}
+
+pub fn parse_hark_callback_request(raw_http: &str) -> Option<(bool, HarkOAuthCallbackPayload)> {
+  let (head, body) = raw_http
+    .split_once("\r\n\r\n")
+    .or_else(|| raw_http.split_once("\n\n"))
+    .unwrap_or((raw_http, ""));
+  let first_line = head.lines().next()?.trim();
+  let mut parts = first_line.split_whitespace();
+  let method = parts.next()?;
+  let target = parts.next()?;
+  if method.eq_ignore_ascii_case("OPTIONS") {
+    return Some((true, HarkOAuthCallbackPayload::default()));
+  }
+  if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("POST") {
+    return None;
+  }
+
+  let mut payload = HarkOAuthCallbackPayload::default();
+  if let Ok(parsed) = url::Url::parse(&format!("http://127.0.0.1{target}")) {
+    for (k, v) in parsed.query_pairs() {
+      let val = v.trim();
+      if val.is_empty() {
+        continue;
+      }
+      match k.as_ref() {
+        "nonce" => payload.nonce = Some(val.to_string()),
+        "code" => payload.code = Some(val.to_string()),
+        "region" | "hark_region" => payload.region = Some(val.to_string()),
+        "cookie" => payload.cookie = Some(val.to_string()),
+        "error" | "error_description" if payload.error.is_none() => {
+          payload.error = Some(val.to_string())
+        }
+        _ => {}
+      }
+    }
+  }
+
+  let trimmed_body = body.trim();
+  if method.eq_ignore_ascii_case("POST") && !trimmed_body.is_empty() {
+    if trimmed_body.starts_with('{') {
+      if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed_body) {
+        if payload.nonce.is_none() {
+          payload.nonce = val.get("nonce").and_then(|v| v.as_str()).map(ToString::to_string);
+        }
+        if payload.code.is_none() {
+          payload.code = val.get("code").and_then(|v| v.as_str()).map(ToString::to_string);
+        }
+        if payload.region.is_none() {
+          payload.region = val
+            .get("region")
+            .or_else(|| val.get("hark_region"))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        }
+        if payload.cookie.is_none() {
+          payload.cookie = val.get("cookie").and_then(|v| v.as_str()).map(ToString::to_string);
+        }
+        if payload.error.is_none() {
+          payload.error = val
+            .get("error")
+            .or_else(|| val.get("error_description"))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        }
+      }
+    } else {
+      for (k, v) in url::form_urlencoded::parse(trimmed_body.as_bytes()) {
+        let val = v.trim();
+        if val.is_empty() {
+          continue;
+        }
+        match k.as_ref() {
+          "nonce" if payload.nonce.is_none() => payload.nonce = Some(val.to_string()),
+          "code" if payload.code.is_none() => payload.code = Some(val.to_string()),
+          "region" | "hark_region" if payload.region.is_none() => {
+            payload.region = Some(val.to_string())
+          }
+          "cookie" if payload.cookie.is_none() => payload.cookie = Some(val.to_string()),
+          "error" | "error_description" if payload.error.is_none() => {
+            payload.error = Some(val.to_string())
+          }
+          _ => {}
+        }
+      }
+    }
+  }
+
+  if payload.code.is_none() && payload.cookie.is_none() && payload.error.is_none() {
+    return None;
+  }
+  Some((false, payload))
+}
+
+#[cfg(any(desktop, target_os = "android"))]
+pub async fn ensure_hark_callback_listener<F, Fut>(on_callback: F) -> Result<u16, String>
+where
+  F: Fn(HarkOAuthCallbackPayload) -> Fut + Send + Sync + 'static,
+  Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let callback_handler = std::sync::Arc::new(on_callback);
+  HARK_CALLBACK_SERVER_ONCE
+    .get_or_try_init(|| async move {
+      let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("启动 Hark 本地回调服务失败: {e}"))?;
+      let port = listener
+        .local_addr()
+        .map_err(|e| format!("读取 Hark 本地回调端口失败: {e}"))?
+        .port();
+      tauri::async_runtime::spawn(async move {
+        loop {
+          let Ok((mut socket, _)) = listener.accept().await else {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            continue;
+          };
+          let handler = callback_handler.clone();
+          tauri::async_runtime::spawn(async move {
+            let mut buf = [0u8; 16384];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+              return;
+            }
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let Some((is_preflight, payload)) = parse_hark_callback_request(&req_text) else {
+              let _ = socket
+                .write_all(
+                  b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+              return;
+            };
+            if is_preflight {
+              let _ = socket
+                .write_all(
+                  b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+              return;
+            }
+            #[cfg(target_os = "android")]
+            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>昆仑</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>Hark 授权已完成</h3><p style=\"color:#666;margin-bottom:20px\">正在自动返回「昆仑」…</p><a href=\"hark-desktop://oauth-done\" style=\"display:inline-block;padding:10px 22px;background:#07c160;color:#fff;border-radius:8px;text-decoration:none;font-weight:600\">点击返回「昆仑」</a><script>try{window.location.replace('hark-desktop://oauth-done');}catch(e){}setTimeout(function(){window.close()},500);</script></body></html>";
+            #[cfg(not(target_os = "android"))]
+            let body_html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>昆仑</title></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:64px 20px;color:#111\"><h3>Hark 授权已完成</h3><p style=\"color:#666\">正在返回「昆仑」，您可以关闭此页面。</p><script>setTimeout(function(){window.close()},500)</script></body></html>";
+            let resp = format!(
+              "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+              body_html.len(),
+              body_html
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            handler(payload).await;
+          });
+        }
+      });
+      Ok(port)
+    })
+    .await
+    .copied()
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub async fn authenticate_macos_web_session(
+  app: &tauri::AppHandle,
+  auth_url: String,
+  callback_scheme: String,
+  ephemeral: bool,
+) -> Result<String, String> {
+  use objc2::rc::Retained;
+  use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol};
+  use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
+  use objc2_foundation::{NSError, NSString};
+  use tauri::Manager;
+
+  #[link(name = "AuthenticationServices", kind = "framework")]
+  unsafe extern "C" {}
+
+  struct AuthAnchorIvars {
+    window_ptr: usize,
+  }
+
+  define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = AuthAnchorIvars]
+    struct MaamWebAuthAnchorProvider;
+
+    unsafe impl NSObjectProtocol for MaamWebAuthAnchorProvider {}
+
+    impl MaamWebAuthAnchorProvider {
+      #[unsafe(method(presentationAnchorForWebAuthenticationSession:))]
+      fn presentation_anchor(&self, _session: *mut AnyObject) -> *mut AnyObject {
+        self.ivars().window_ptr as *mut AnyObject
+      }
+    }
+  );
+
+  let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+  let tx_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+  let app_for_main = app.clone();
+
+  app
+    .run_on_main_thread(move || {
+      let Some(mtm) = MainThreadMarker::new() else {
+        if let Some(s) = tx_cell.lock().unwrap().take() {
+          let _ = s.send(Err("当前不在 macOS 主线程".to_string()));
+        }
+        return;
+      };
+      let Some(nsurl_cls) = AnyClass::get(c"NSURL") else {
+        if let Some(s) = tx_cell.lock().unwrap().take() {
+          let _ = s.send(Err("无法加载 NSURL".to_string()));
+        }
+        return;
+      };
+      let Some(auth_cls) = AnyClass::get(c"ASWebAuthenticationSession") else {
+        if let Some(s) = tx_cell.lock().unwrap().take() {
+          let _ = s.send(Err("系统不支持 ASWebAuthenticationSession".to_string()));
+        }
+        return;
+      };
+      let ns_url_str = NSString::from_str(&auth_url);
+      let ns_url: Option<Retained<AnyObject>> =
+        unsafe { msg_send![nsurl_cls, URLWithString: &*ns_url_str] };
+      let Some(ns_url) = ns_url else {
+        if let Some(s) = tx_cell.lock().unwrap().take() {
+          let _ = s.send(Err("Cue 登录地址无效".to_string()));
+        }
+        return;
+      };
+      let ns_scheme = NSString::from_str(&callback_scheme);
+
+      let win_ptr: usize = app_for_main
+        .get_window("main")
+        .and_then(|w| w.ns_window().ok())
+        .map(|p| p as usize)
+        .unwrap_or(0);
+      if win_ptr == 0 {
+        if let Some(s) = tx_cell.lock().unwrap().take() {
+          let _ = s.send(Err("无法定位主窗口以展示系统授权弹窗".to_string()));
+        }
+        return;
+      }
+
+      let anchor = mtm.alloc::<MaamWebAuthAnchorProvider>();
+      let anchor = anchor.set_ivars(AuthAnchorIvars { window_ptr: win_ptr });
+      let anchor: Retained<MaamWebAuthAnchorProvider> = unsafe { msg_send![super(anchor), init] };
+
+      let session_ptr_cell = std::sync::Arc::new(std::sync::Mutex::new((0usize, 0usize)));
+      let session_ptr_cleanup = session_ptr_cell.clone();
+      let app_cleanup = app_for_main.clone();
+      let tx_inner = tx_cell.clone();
+
+      let completion = block2::RcBlock::new(move |callback_url: *mut AnyObject, error: *mut NSError| {
+        let outcome = if !callback_url.is_null() {
+          let abs_str: Retained<NSString> = unsafe { msg_send![callback_url, absoluteString] };
+          Ok(abs_str.to_string())
+        } else if !error.is_null() {
+          let code: isize = unsafe { (&*error).code() };
+          if code == 1 {
+            Err("已取消 Cue 系统浏览器登录".to_string())
+          } else {
+            let desc = unsafe { (&*error).localizedDescription().to_string() };
+            Err(format!("系统浏览器登录失败: {desc}"))
+          }
+        } else {
+          Err("未收到 Cue 登录回调".to_string())
+        };
+
+        if let Some(s) = tx_inner.lock().unwrap().take() {
+          let _ = s.send(outcome);
+        }
+
+        let (raw_sess, raw_anchor) = {
+          let mut guard = session_ptr_cleanup.lock().unwrap();
+          let pair = *guard;
+          *guard = (0, 0);
+          pair
+        };
+        if raw_sess != 0 || raw_anchor != 0 {
+          let _ = app_cleanup.run_on_main_thread(move || unsafe {
+            if raw_sess != 0 {
+              let _ = Retained::from_raw(raw_sess as *mut AnyObject);
+            }
+            if raw_anchor != 0 {
+              let _ = Retained::from_raw(raw_anchor as *mut MaamWebAuthAnchorProvider);
+            }
+          });
+        }
+      });
+
+      let alloc_sess: *mut AnyObject = unsafe { msg_send![auth_cls, alloc] };
+      let raw_sess_init: *mut AnyObject = unsafe {
+        msg_send![
+          alloc_sess,
+          initWithURL: &*ns_url,
+          callbackURLScheme: &*ns_scheme,
+          completionHandler: &*completion
+        ]
+      };
+      let Some(session) = (unsafe { Retained::from_raw(raw_sess_init) }) else {
+        if let Some(s) = tx_cell.lock().unwrap().take() {
+          let _ = s.send(Err("初始化系统认证会话失败".to_string()));
+        }
+        return;
+      };
+
+      unsafe {
+        let _: () = msg_send![&*session, setPresentationContextProvider: &*anchor];
+        let _: () = msg_send![&*session, setPrefersEphemeralWebBrowserSession: if ephemeral { Bool::YES } else { Bool::NO }];
+      }
+
+      let raw_sess = Retained::into_raw(session.clone()) as usize;
+      let raw_anchor = Retained::into_raw(anchor) as usize;
+      *session_ptr_cell.lock().unwrap() = (raw_sess, raw_anchor);
+
+      let started: Bool = unsafe { msg_send![&*session, start] };
+      if !started.as_bool() {
+        let (s_ptr, a_ptr) = {
+          let mut g = session_ptr_cell.lock().unwrap();
+          let pair = *g;
+          *g = (0, 0);
+          pair
+        };
+        unsafe {
+          if s_ptr != 0 {
+            let _ = Retained::from_raw(s_ptr as *mut AnyObject);
+          }
+          if a_ptr != 0 {
+            let _ = Retained::from_raw(a_ptr as *mut MaamWebAuthAnchorProvider);
+          }
+        }
+        if let Some(s) = tx_cell.lock().unwrap().take() {
+          let _ = s.send(Err("无法拉起 macOS 系统登录窗".to_string()));
+        }
+      }
+    })
+    .map_err(|e| format!("调度系统浏览器登录失败: {e}"))?;
+
+  rx.await.map_err(|_| "系统浏览器登录被中断".to_string())?
+}
+
+#[cfg(windows)]
+pub fn lock_windows_manager_webview_zoom(webview: &tauri::Webview, initial_zoom: f64) {
+  let clamped_zoom = initial_zoom.clamp(0.7, 1.5);
+  let _ = webview.with_webview(move |pwv| unsafe {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings5;
     use windows::core::Interface;
 
     let controller = pwv.controller();
-    let _ = controller.SetZoomFactor(1.0);
+    let _ = controller.SetZoomFactor(clamped_zoom);
     if let Ok(core) = controller.CoreWebView2() {
       if let Ok(settings) = core.Settings() {
         let _ = settings.SetIsZoomControlEnabled(false);
@@ -2149,9 +3252,46 @@ pub struct ProxyTestResult {
   pub target_host: String,
   pub used_proxy: bool,
   pub message: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub exit_ip: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub exit_location: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub route_label: Option<String>,
 }
 
-#[cfg(desktop)]
+pub fn new_reqwest_client_builder() -> reqwest::ClientBuilder {
+  #[cfg(target_os = "android")]
+  {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+      rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("valid default TLS versions")
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    return reqwest::Client::builder().tls_backend_preconfigured(tls);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    reqwest::Client::builder()
+  }
+}
+
+fn classify_proxy_probe_status(code: u16) -> Result<(), String> {
+  match code {
+    407 => Err("代理鉴权失败 (HTTP 407)".to_string()),
+    451 => Err("地区受限不可用 (HTTP 451)".to_string()),
+    403 => Err("被目标站拦截或地区封锁 (HTTP 403)".to_string()),
+    429 => Err("出口 IP 被限流 (HTTP 429)".to_string()),
+    500..=599 => Err(format!("上游或目标站异常 (HTTP {code})")),
+    _ => Ok(()),
+  }
+}
+
 pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<ProxyTestResult, String> {
   let proxy_opt = parse_account_proxy(raw_proxy)?;
   let parsed_target = url::Url::parse(target_url.trim())
@@ -2163,14 +3303,16 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
     .to_string();
   let used_proxy = proxy_opt.is_some();
 
-  let mut builder = reqwest::Client::builder()
+  let mut builder = new_reqwest_client_builder()
     .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
-    .connect_timeout(std::time::Duration::from_secs(6))
-    .timeout(std::time::Duration::from_secs(10))
+    .connect_timeout(std::time::Duration::from_secs(4))
+    .timeout(std::time::Duration::from_secs(6))
+    .pool_max_idle_per_host(1)
     .redirect(reqwest::redirect::Policy::none());
 
   if let Some(ref proxy_url) = proxy_opt {
-    let proxy = reqwest::Proxy::all(proxy_url.as_str())
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url)?;
+    let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
     builder = builder.proxy(proxy);
   }
@@ -2179,28 +3321,68 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
     .build()
     .map_err(|e| format!("初始化测速客户端失败: {e}"))?;
 
-  let start = std::time::Instant::now();
-  let mut res = client.head(parsed_target.clone()).send().await;
-  if let Ok(ref resp) = res {
-    if resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
-      res = client.get(parsed_target).send().await;
+  let send_probe = |use_get: bool| {
+    if use_get {
+      client
+        .get(parsed_target.clone())
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .send()
+    } else {
+      client.head(parsed_target.clone()).send()
     }
-  }
-  let latency_ms = start.elapsed().as_millis() as u64;
+  };
 
-  match res {
-    Ok(resp) => {
-      let code = resp.status().as_u16();
-      let prefix = if used_proxy { "代理连通" } else { "系统网络连通" };
-      Ok(ProxyTestResult {
-        ok: true,
-        latency_ms,
-        status_code: Some(code),
+  let mut use_get = false;
+  let start = std::time::Instant::now();
+  let mut res = send_probe(false).await;
+  if let Ok(ref resp) = res {
+    let st = resp.status();
+    if st == reqwest::StatusCode::METHOD_NOT_ALLOWED || st == reqwest::StatusCode::NOT_IMPLEMENTED {
+      use_get = true;
+      let retry_start = std::time::Instant::now();
+      let retry_res = send_probe(true).await;
+      let cold_ms = retry_start.elapsed().as_millis() as u64;
+      res = retry_res;
+      return finish_two_phase_probe(
+        res,
+        cold_ms,
+        use_get,
+        &send_probe,
         target_host,
         used_proxy,
-        message: format!("{prefix} · {latency_ms} ms (HTTP {code})"),
-      })
+      )
+      .await;
     }
+  }
+  let cold_ms = start.elapsed().as_millis() as u64;
+  finish_two_phase_probe(
+    res,
+    cold_ms,
+    use_get,
+    &send_probe,
+    target_host,
+    used_proxy,
+  )
+  .await
+}
+
+async fn finish_two_phase_probe<F, Fut>(
+  cold_res: Result<reqwest::Response, reqwest::Error>,
+  cold_ms: u64,
+  use_get: bool,
+  send_probe: &F,
+  target_host: String,
+  used_proxy: bool,
+) -> Result<ProxyTestResult, String>
+where
+  F: Fn(bool) -> Fut,
+  Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+{
+  let prefix = if used_proxy { "代理连通" } else { "系统网络连通" };
+  let err_prefix = if used_proxy { "代理不可用" } else { "连接失败" };
+
+  let resp = match cold_res {
+    Ok(r) => r,
     Err(err) => {
       let reason = if err.is_timeout() {
         "连接超时".to_string()
@@ -2213,23 +3395,290 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
       } else {
         format!("请求失败: {err}")
       };
-      let prefix = if used_proxy { "代理不可用" } else { "连接失败" };
-      Ok(ProxyTestResult {
+      return Ok(ProxyTestResult {
         ok: false,
-        latency_ms,
+        latency_ms: cold_ms,
         status_code: None,
         target_host,
         used_proxy,
-        message: format!("{prefix}（{reason}，耗时 {latency_ms} ms）"),
-      })
+        message: format!("{err_prefix}（{reason}，耗时 {cold_ms} ms）"),
+        exit_ip: None,
+        exit_location: None,
+        route_label: None,
+      });
+    }
+  };
+
+  let code = resp.status().as_u16();
+  let mut resp = resp;
+  if !use_get {
+    let _ = resp.bytes().await;
+  } else {
+    let mut drained = 0usize;
+    while drained < 65_536 {
+      match resp.chunk().await {
+        Ok(Some(chunk)) => drained += chunk.len(),
+        _ => break,
+      }
     }
   }
+
+  if let Err(reason) = classify_proxy_probe_status(code) {
+    return Ok(ProxyTestResult {
+      ok: false,
+      latency_ms: cold_ms,
+      status_code: Some(code),
+      target_host,
+      used_proxy,
+      message: format!("{err_prefix} · {reason}（耗时 {cold_ms} ms）"),
+      exit_ip: None,
+      exit_location: None,
+      route_label: None,
+    });
+  }
+
+  let warm_start = std::time::Instant::now();
+  let warm_res = send_probe(use_get).await;
+  let warm_ms = warm_start.elapsed().as_millis() as u64;
+
+  if let Ok(warm_resp) = warm_res {
+    let warm_code = warm_resp.status().as_u16();
+    if !use_get {
+      let _ = warm_resp.bytes().await;
+    } else {
+      drop(warm_resp);
+    }
+    if classify_proxy_probe_status(warm_code).is_ok() {
+      let latency_ms = warm_ms.max(1);
+      return Ok(ProxyTestResult {
+        ok: true,
+        latency_ms,
+        status_code: Some(warm_code),
+        target_host: target_host.clone(),
+        used_proxy,
+        message: format!(
+          "{prefix} · {target_host} · 延迟 {latency_ms}ms（首连 {cold_ms}ms · HTTP {warm_code}）"
+        ),
+        exit_ip: None,
+        exit_location: None,
+        route_label: None,
+      });
+    }
+  }
+
+  let latency_ms = cold_ms.max(1);
+  Ok(ProxyTestResult {
+    ok: true,
+    latency_ms,
+    status_code: Some(code),
+    target_host: target_host.clone(),
+    used_proxy,
+    message: format!("{prefix} · {target_host} · 首连 {latency_ms}ms (HTTP {code})"),
+    exit_ip: None,
+    exit_location: None,
+    route_label: None,
+  })
 }
 
-#[cfg(not(desktop))]
-#[allow(dead_code)]
-pub async fn test_account_proxy(_target_url: &str, _raw_proxy: &str) -> Result<ProxyTestResult, String> {
-  Err("当前平台不支持代理测试".to_string())
+const PROXY_LATENCY_PROBE_PRIMARY: &str = "http://www.gstatic.com/generate_204";
+const PROXY_LATENCY_PROBE_FALLBACK: &str = "http://cp.cloudflare.com/generate_204";
+
+async fn probe_generate_204(
+  client: &reqwest::Client,
+  url: &str,
+  used_proxy: bool,
+) -> (ProxyTestResult, bool) {
+  let prefix = if used_proxy { "代理连通" } else { "系统网络连通" };
+  let err_prefix = if used_proxy { "代理不可用" } else { "连接失败" };
+  let target_host = url::Url::parse(url)
+    .ok()
+    .and_then(|u| u.host_str().map(str::to_string))
+    .unwrap_or_else(|| "generate_204".to_string());
+
+  let start = std::time::Instant::now();
+  let cold_res = client.get(url).send().await;
+  let cold_ms = start.elapsed().as_millis() as u64;
+
+  let resp = match cold_res {
+    Ok(r) => r,
+    Err(err) => {
+      let reason = if err.is_timeout() {
+        "连接超时".to_string()
+      } else if err.is_connect() {
+        if used_proxy {
+          "无法连接到代理或代理握手失败".to_string()
+        } else {
+          "无法连接到测速服务器".to_string()
+        }
+      } else {
+        format!("请求失败: {err}")
+      };
+      return (
+        ProxyTestResult {
+          ok: false,
+          latency_ms: cold_ms,
+          status_code: None,
+          target_host,
+          used_proxy,
+          message: format!("{err_prefix}（{reason}，耗时 {cold_ms} ms）"),
+          exit_ip: None,
+          exit_location: None,
+          route_label: None,
+        },
+        false,
+      );
+    }
+  };
+
+  let code = resp.status().as_u16();
+  let _ = resp.bytes().await;
+  if let Err(reason) = classify_proxy_probe_status(code) {
+    let should_fallback = code != 407;
+    return (
+      ProxyTestResult {
+        ok: false,
+        latency_ms: cold_ms,
+        status_code: Some(code),
+        target_host,
+        used_proxy,
+        message: format!("{err_prefix} · {reason}（耗时 {cold_ms} ms）"),
+        exit_ip: None,
+        exit_location: None,
+        route_label: None,
+      },
+      should_fallback,
+    );
+  }
+
+  let warm_start = std::time::Instant::now();
+  let warm_res = client.get(url).send().await;
+  let warm_ms = warm_start.elapsed().as_millis() as u64;
+
+  if let Ok(warm_resp) = warm_res {
+    let warm_code = warm_resp.status().as_u16();
+    let _ = warm_resp.bytes().await;
+    if classify_proxy_probe_status(warm_code).is_ok() {
+      let latency_ms = warm_ms.max(1);
+      return (
+        ProxyTestResult {
+          ok: true,
+          latency_ms,
+          status_code: Some(warm_code),
+          target_host,
+          used_proxy,
+          message: format!("{prefix} · 延迟 {latency_ms}ms（首连 {cold_ms}ms）"),
+          exit_ip: None,
+          exit_location: None,
+          route_label: None,
+        },
+        false,
+      );
+    }
+  }
+
+  let latency_ms = cold_ms.max(1);
+  (
+    ProxyTestResult {
+      ok: true,
+      latency_ms,
+      status_code: Some(code),
+      target_host,
+      used_proxy,
+      message: format!("{prefix} · 首连 {latency_ms}ms (HTTP {code})"),
+      exit_ip: None,
+      exit_location: None,
+      route_label: None,
+    },
+    false,
+  )
+}
+
+pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult, String> {
+  let proxy_opt = parse_account_proxy(raw_proxy)?;
+  let used_proxy = proxy_opt.is_some();
+
+  let mut builder = new_reqwest_client_builder()
+    .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15")
+    .connect_timeout(std::time::Duration::from_secs(3))
+    .timeout(std::time::Duration::from_secs(5))
+    .pool_max_idle_per_host(1)
+    .redirect(reqwest::redirect::Policy::none());
+
+  if let Some(ref proxy_url) = proxy_opt {
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url)?;
+    let proxy = reqwest::Proxy::all(effective.as_str())
+      .map_err(|e| format!("构造代理客户端失败: {e}"))?;
+    builder = builder.proxy(proxy);
+  }
+
+  let client = builder
+    .build()
+    .map_err(|e| format!("初始化测速客户端失败: {e}"))?;
+
+  let (primary_res, should_fallback) =
+    probe_generate_204(&client, PROXY_LATENCY_PROBE_PRIMARY, used_proxy).await;
+  if primary_res.ok || !should_fallback {
+    return Ok(primary_res);
+  }
+
+  let (fallback_res, _) =
+    probe_generate_204(&client, PROXY_LATENCY_PROBE_FALLBACK, used_proxy).await;
+  Ok(fallback_res)
+}
+
+pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<String>)> {
+  let proxy_opt = parse_account_proxy(raw_proxy).ok()?;
+  let mut builder = new_reqwest_client_builder()
+    .user_agent("curl/8.7.1")
+    .connect_timeout(std::time::Duration::from_secs(3))
+    .timeout(std::time::Duration::from_millis(3500))
+    .redirect(reqwest::redirect::Policy::none());
+  if let Some(ref proxy_url) = proxy_opt {
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?;
+    let proxy = reqwest::Proxy::all(effective.as_str()).ok()?;
+    builder = builder.proxy(proxy);
+  }
+  let client = builder.build().ok()?;
+
+  if let Ok(resp) = client.get("https://ipinfo.io/json").send().await {
+    if resp.status().is_success() {
+      if let Ok(val) = resp.json::<serde_json::Value>().await {
+        if let Some(ip) = val.get("ip").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+          let country = val.get("country").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+          let city = val.get("city").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+          let loc = match (country.is_empty(), city.is_empty()) {
+            (false, false) => Some(format!("{country} · {city}")),
+            (false, true) => Some(country.to_string()),
+            (true, false) => Some(city.to_string()),
+            (true, true) => None,
+          };
+          return Some((ip.to_string(), loc));
+        }
+      }
+    }
+  }
+
+  let mut fallback_builder = new_reqwest_client_builder()
+    .user_agent("curl/8.7.1")
+    .connect_timeout(std::time::Duration::from_secs(3))
+    .timeout(std::time::Duration::from_secs(3))
+    .redirect(reqwest::redirect::Policy::none());
+  if let Some(ref proxy_url) = proxy_opt {
+    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?;
+    let proxy = reqwest::Proxy::all(effective.as_str()).ok()?;
+    fallback_builder = fallback_builder.proxy(proxy);
+  }
+  let fallback_client = fallback_builder.build().ok()?;
+  if let Ok(resp) = fallback_client.get("https://api.ipify.org?format=json").send().await {
+    if resp.status().is_success() {
+      if let Ok(val) = resp.json::<serde_json::Value>().await {
+        if let Some(ip) = val.get("ip").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+          return Some((ip.to_string(), None));
+        }
+      }
+    }
+  }
+  None
 }
 
 #[cfg(mobile)]
@@ -2257,6 +3706,32 @@ mod tests {
     let domain = parse_account_proxy("http://proxy_1.example-host.local:80").unwrap().unwrap();
     assert_eq!(format_account_proxy(&domain), "http://proxy_1.example-host.local:80");
 
+    let socks = parse_account_proxy("socks5://127.0.0.1:1080").unwrap().unwrap();
+    assert_eq!(format_account_proxy(&socks), "socks5://127.0.0.1:1080");
+
+    let socks_auth = parse_account_proxy("socks5h://alice:p%40ss@127.0.0.1:1080").unwrap().unwrap();
+    assert_eq!(format_account_proxy(&socks_auth), "socks5://alice:p%40ss@127.0.0.1:1080");
+
+    let http_auth = parse_account_proxy("http://user:pass@127.0.0.1:7890").unwrap().unwrap();
+    assert_eq!(format_account_proxy(&http_auth), "http://user:pass@127.0.0.1:7890");
+
+    let resin_tpl = parse_account_proxy("http://{account}:tok@127.0.0.1:2260").unwrap().unwrap();
+    let formatted_tpl = format_account_proxy(&resin_tpl);
+    assert_eq!(formatted_tpl, "http://{account}:tok@127.0.0.1:2260");
+    assert_eq!(
+      resolve_proxy_url_template(&formatted_tpl, "muse", "550e8400-e29b-41d4-a716-446655440000", Some("主力号 A")),
+      "http://muse.550e8400:tok@127.0.0.1:2260"
+    );
+    assert_eq!(
+      resolve_proxy_url_template(
+        "socks5://{provider}.{short_uuid}:tok@127.0.0.1:2260",
+        "hark",
+        "1234abcd-0000-0000-0000-000000000000",
+        Some("test_01"),
+      ),
+      "socks5://hark.1234abcd:tok@127.0.0.1:2260"
+    );
+
     for invalid in [
       "http://127.0.0.1",
       "http://127.0.0.1/",
@@ -2264,9 +3739,7 @@ mod tests {
       "http://[::1]",
       "http://[::1]/",
       "http://127.0.0.1:0",
-      "socks5://127.0.0.1:7890",
       "https://127.0.0.1:7890",
-      "http://user:pass@127.0.0.1:7890",
       "http://127.0.0.1:7890/path",
       "http://127.0.0.1:7890?a=1",
       "http://127.0.0.1:7890#frag",
@@ -2531,5 +4004,40 @@ mod tests {
       ]),
       None
     );
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn parse_hark_callback_request_supports_get_post_and_options() {
+    let (pre, _) = parse_hark_callback_request("OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+    assert!(pre);
+
+    let (pre2, p_get) = parse_hark_callback_request(
+      "GET /callback?code=c_123&nonce=pkce.abc&region=us HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )
+    .unwrap();
+    assert!(!pre2);
+    assert_eq!(p_get.code.as_deref(), Some("c_123"));
+    assert_eq!(p_get.nonce.as_deref(), Some("pkce.abc"));
+    assert_eq!(p_get.region.as_deref(), Some("us"));
+
+    let (pre3, p_post) = parse_hark_callback_request(
+      "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n{\"code\":\"c_456\",\"nonce\":\"pkce.def\",\"hark_region\":\"eu\"}",
+    )
+    .unwrap();
+    assert!(!pre3);
+    assert_eq!(p_post.code.as_deref(), Some("c_456"));
+    assert_eq!(p_post.nonce.as_deref(), Some("pkce.def"));
+    assert_eq!(p_post.region.as_deref(), Some("eu"));
+  }
+
+  #[test]
+  fn classify_proxy_probe_status_rejects_blocked_and_gateway_errors() {
+    for ok_code in [200, 204, 206, 301, 302, 401, 404] {
+      assert!(classify_proxy_probe_status(ok_code).is_ok(), "expected {ok_code} ok");
+    }
+    for bad_code in [403, 407, 429, 451, 500, 502, 503, 504] {
+      assert!(classify_proxy_probe_status(bad_code).is_err(), "expected {bad_code} err");
+    }
   }
 }

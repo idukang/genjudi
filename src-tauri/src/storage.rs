@@ -26,6 +26,10 @@ fn default_webdav_filename() -> String {
   "genjudi-sync.genjudi".to_string()
 }
 
+fn default_auto_push_interval_mins() -> u16 {
+  10
+}
+
 /// WebDAV 云同步配置。凭据只保存在本机应用数据目录里的 store 文件内，
 /// 不上传、不外发；同步包本身在本地加密后才写入网盘。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +43,22 @@ pub struct WebDavConfig {
   pub password: String,
   #[serde(default = "default_webdav_filename")]
   pub filename: String,
+  #[serde(default)]
+  pub auto_sync_enabled: bool,
+  #[serde(default = "default_true")]
+  pub auto_pull_on_startup: bool,
+  #[serde(default = "default_auto_push_interval_mins")]
+  pub auto_push_interval_mins: u16,
+  #[serde(default)]
+  pub auto_include_proxy: bool,
+  #[serde(default)]
+  pub sync_passphrase: String,
+  #[serde(default)]
+  pub last_sync_at_ms: u64,
+  #[serde(default)]
+  pub last_remote_exported_at_ms: u64,
+  #[serde(default)]
+  pub last_sync_status: String,
 }
 
 impl Default for WebDavConfig {
@@ -48,6 +68,14 @@ impl Default for WebDavConfig {
       username: String::new(),
       password: String::new(),
       filename: default_webdav_filename(),
+      auto_sync_enabled: false,
+      auto_pull_on_startup: true,
+      auto_push_interval_mins: default_auto_push_interval_mins(),
+      auto_include_proxy: false,
+      sync_passphrase: String::new(),
+      last_sync_at_ms: 0,
+      last_remote_exported_at_ms: 0,
+      last_sync_status: String::new(),
     }
   }
 }
@@ -65,17 +93,94 @@ pub fn default_global_shortcut() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RelayProxyConfig {
+  #[serde(default)]
+  pub enabled: bool,
+  #[serde(default)]
+  pub pool_id: Option<String>,
+  #[serde(default)]
+  pub node_id: Option<String>,
+  #[serde(default)]
+  pub manual_url: Option<String>,
+  #[serde(default = "default_true")]
+  pub bypass_tun: bool,
+}
+
+impl Default for RelayProxyConfig {
+  fn default() -> Self {
+    Self {
+      enabled: false,
+      pool_id: None,
+      node_id: None,
+      manual_url: None,
+      bypass_tun: true,
+    }
+  }
+}
+
+pub const VALID_REPLY_SOUND_PRESETS: &[&str] = &["crystal", "pop", "marimba", "piano"];
+
+pub fn normalize_reply_sound_preset(raw: &str) -> String {
+  let normalized = raw.trim().to_ascii_lowercase();
+  if VALID_REPLY_SOUND_PRESETS.contains(&normalized.as_str()) {
+    normalized
+  } else {
+    "crystal".to_string()
+  }
+}
+
+fn default_reply_sound_preset() -> String {
+  "crystal".to_string()
+}
+
+pub const MIN_UI_ZOOM_PERCENT: u16 = 70;
+pub const MAX_UI_ZOOM_PERCENT: u16 = 150;
+
+pub fn normalize_ui_zoom_percent(raw: u16) -> u16 {
+  raw.clamp(MIN_UI_ZOOM_PERCENT, MAX_UI_ZOOM_PERCENT)
+}
+
+fn default_ui_zoom_percent() -> u16 {
+  100
+}
+
+fn default_reply_sound_volume() -> u8 {
+  85
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppSettings {
   #[serde(default = "default_true")]
   pub minimize_to_tray: bool,
   #[serde(default = "default_global_shortcut")]
   pub global_shortcut: String,
+  #[serde(default = "default_ui_zoom_percent")]
+  pub ui_zoom_percent: u16,
   #[serde(default)]
   pub auto_approve: bool,
   #[serde(default = "default_true")]
   pub isolate_same_proxy_keep_alive: bool,
   #[serde(default = "default_silent_sync_interval_mins")]
   pub silent_sync_interval_mins: u16,
+  #[serde(default = "default_true")]
+  pub enable_protocol_transport: bool,
+  #[serde(default = "default_true")]
+  pub reply_notification_enabled: bool,
+  #[serde(default = "default_true")]
+  pub reply_sound_enabled: bool,
+  #[serde(default = "default_reply_sound_preset")]
+  pub reply_sound_preset: String,
+  #[serde(default = "default_reply_sound_volume")]
+  pub reply_sound_volume: u8,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reply_sound_custom_name: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reply_sound_custom_data_url: Option<String>,
+  #[serde(default)]
+  pub notify_only_when_background: bool,
+  #[serde(default)]
+  pub relay_proxy: RelayProxyConfig,
   #[serde(default)]
   pub webdav: WebDavConfig,
 }
@@ -85,9 +190,19 @@ impl Default for AppSettings {
     Self {
       minimize_to_tray: true,
       global_shortcut: default_global_shortcut(),
+      ui_zoom_percent: default_ui_zoom_percent(),
       auto_approve: false,
       isolate_same_proxy_keep_alive: true,
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
+      enable_protocol_transport: true,
+      reply_notification_enabled: true,
+      reply_sound_enabled: true,
+      reply_sound_preset: default_reply_sound_preset(),
+      reply_sound_volume: default_reply_sound_volume(),
+      reply_sound_custom_name: None,
+      reply_sound_custom_data_url: None,
+      notify_only_when_background: false,
+      relay_proxy: RelayProxyConfig::default(),
       webdav: WebDavConfig::default(),
     }
   }
@@ -130,6 +245,66 @@ pub enum AuthState {
   LoggedOut,
 }
 
+fn default_sub_node_enabled() -> bool {
+  true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionNode {
+  pub id: String,
+  pub name: String,
+  pub protocol: String,
+  pub server: String,
+  pub port: u16,
+  pub outbound: serde_json::Value,
+  #[serde(default = "default_sub_node_enabled")]
+  pub enabled: bool,
+}
+
+fn default_proxy_pool_bypass_tun() -> bool {
+  true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyPool {
+  pub id: String,
+  pub name: String,
+  #[serde(default)]
+  pub proxies: Vec<String>,
+  #[serde(default)]
+  pub timezone: Option<String>,
+  #[serde(default)]
+  pub subscription_url: Option<String>,
+  #[serde(default)]
+  pub node_filter: Option<String>,
+  #[serde(default)]
+  pub subscription_nodes: Vec<SubscriptionNode>,
+  #[serde(default)]
+  pub subscription_updated_at_ms: Option<u64>,
+  #[serde(default = "default_proxy_pool_bypass_tun")]
+  pub bypass_tun: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueAgentProfile {
+  pub agent_uid: String,
+  pub session_uid: String,
+  pub name: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub description: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub avatar_url: Option<String>,
+  #[serde(default)]
+  pub is_manus: bool,
+  #[serde(default)]
+  pub is_custom: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub role_prompt: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountRecord {
@@ -141,6 +316,12 @@ pub struct AccountRecord {
   pub auto_alias: bool,
   #[serde(default)]
   pub proxy_url: Option<String>,
+  #[serde(default)]
+  pub proxy_via_relay: bool,
+  #[serde(default)]
+  pub proxy_pool_id: Option<String>,
+  #[serde(default)]
+  pub proxy_pool_node_id: Option<String>,
   #[serde(default)]
   pub timezone: Option<String>,
   #[serde(default)]
@@ -157,6 +338,12 @@ pub struct AccountRecord {
   pub cookie_expires_at_ms: Option<u64>,
   #[serde(default)]
   pub cookie_session_only: bool,
+  #[serde(default)]
+  pub lightweight_chat: bool,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub cue_agents: Vec<CueAgentProfile>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub active_cue_agent_uid: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +359,7 @@ pub enum GroupReplyStatus {
   Queued,
   Sending,
   Streaming,
+  WaitingApproval,
   #[default]
   Done,
   NeedsAuth,
@@ -197,6 +385,8 @@ pub struct GroupMemberRole {
   pub member: AccountKey,
   #[serde(default)]
   pub role: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cue_agent_uid: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -260,6 +450,46 @@ impl ExternalAgentRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GroupMediaAttachment {
+  pub kind: String,
+  pub url: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub mime_type: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectApprovalOption {
+  pub label: String,
+  pub decision: String,
+  #[serde(default)]
+  pub destructive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectApprovalRequest {
+  pub provider: String,
+  pub approval_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub conversation_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub dispatch_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub display_hint: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub message_revision: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub allow_always_scope: Option<String>,
+  pub summary: String,
+  #[serde(default)]
+  pub options: Vec<DirectApprovalOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GroupChatMessage {
   pub id: String,
   pub role: String,
@@ -283,6 +513,12 @@ pub struct GroupChatMessage {
   pub hop_depth: u8,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub auto_routed_channel: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub media: Vec<GroupMediaAttachment>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pending_approval: Option<DirectApprovalRequest>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub remote_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,6 +548,59 @@ pub struct GroupChatRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DirectChatTopic {
+  pub id: String,
+  pub title: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub thread_url: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_remote_event_id: Option<String>,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+  #[serde(default)]
+  pub messages: Vec<GroupChatMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptTemplate {
+  pub id: String,
+  pub shortcut: String,
+  pub title: String,
+  pub content: String,
+}
+
+pub fn default_prompt_templates() -> Vec<PromptTemplate> {
+  vec![
+    PromptTemplate {
+      id: "builtin-sum".to_string(),
+      shortcut: "sum".to_string(),
+      title: "总结核心要点".to_string(),
+      content: "请用条理清晰的分点方式总结以上内容的核心结论、关键数据与待办事项：\n".to_string(),
+    },
+    PromptTemplate {
+      id: "builtin-tr".to_string(),
+      shortcut: "tr".to_string(),
+      title: "中英专业翻译".to_string(),
+      content: "请将以下内容自然准确地翻译为简体中文（如原文已是中文则译为地道英文），保留专业术语：\n".to_string(),
+    },
+    PromptTemplate {
+      id: "builtin-code".to_string(),
+      shortcut: "code".to_string(),
+      title: "代码审查与优化".to_string(),
+      content: "请审查以下代码或报错信息，指出潜在 bug、性能隐患并给出直接可运行的修改方案：\n".to_string(),
+    },
+    PromptTemplate {
+      id: "builtin-polish".to_string(),
+      shortcut: "polish".to_string(),
+      title: "润色与精简表达".to_string(),
+      content: "请在不改变原意的前提下润色以下文案，使表达更简洁、专业且重点突出：\n".to_string(),
+    },
+  ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CustomProviderRecord {
   pub id: ProviderId,
   pub name: String,
@@ -320,6 +609,26 @@ pub struct CustomProviderRecord {
   pub extra_hosts: Vec<String>,
   #[serde(default)]
   pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueDirectChatRecord {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub provider_id: Option<ProviderId>,
+  pub account_uuid: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub thread_url: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_remote_event_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub active_topic_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub active_topic_title: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub archived_topics: Vec<DirectChatTopic>,
+  #[serde(default)]
+  pub messages: Vec<GroupChatMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,6 +645,14 @@ pub struct AccountsStoreFile {
   #[serde(default)]
   pub external_agents: Vec<ExternalAgentRecord>,
   #[serde(default)]
+  pub cue_direct_chats: Vec<CueDirectChatRecord>,
+  #[serde(default)]
+  pub proxy_pools: Vec<ProxyPool>,
+  #[serde(default)]
+  pub custom_providers: Vec<CustomProviderRecord>,
+  #[serde(default = "default_prompt_templates")]
+  pub prompt_templates: Vec<PromptTemplate>,
+  #[serde(default)]
   pub settings: AppSettings,
 }
 
@@ -349,6 +666,10 @@ impl Default for AccountsStoreFile {
       pending_cleanup: Vec::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      proxy_pools: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: default_prompt_templates(),
       settings: AppSettings::default(),
     }
   }
@@ -590,6 +911,11 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| item_obj.get("cookie_session_only"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+      let lightweight_chat = item_obj
+        .get("lightweightChat")
+        .or_else(|| item_obj.get("lightweight_chat"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
       if cookie_expires_at_ms.is_some() {
         cookie_session_only = false;
       }
@@ -601,6 +927,46 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         cookie_session_only = false;
       }
 
+      let proxy_pool_id = item_obj
+        .get("proxyPoolId")
+        .or_else(|| item_obj.get("proxy_pool_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let proxy_pool_node_id = if proxy_pool_id.is_some() {
+        item_obj
+          .get("proxyPoolNodeId")
+          .or_else(|| item_obj.get("proxy_pool_node_id"))
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(ToString::to_string)
+      } else {
+        None
+      };
+      let proxy_via_relay = if proxy_pool_id.is_none() && proxy_url.is_some() {
+        item_obj
+          .get("proxyViaRelay")
+          .or_else(|| item_obj.get("proxy_via_relay"))
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false)
+      } else {
+        false
+      };
+      let cue_agents = item_obj
+        .get("cueAgents")
+        .or_else(|| item_obj.get("cue_agents"))
+        .and_then(|v| serde_json::from_value::<Vec<CueAgentProfile>>(v.clone()).ok())
+        .unwrap_or_default();
+      let active_cue_agent_uid = item_obj
+        .get("activeCueAgentUid")
+        .or_else(|| item_obj.get("active_cue_agent_uid"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
       accounts.push(AccountRecord {
         provider_id,
         uuid,
@@ -608,6 +974,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         created_at_ms,
         auto_alias,
         proxy_url,
+        proxy_via_relay,
+        proxy_pool_id,
+        proxy_pool_node_id,
         timezone,
         avatar_url,
         quota_text,
@@ -616,6 +985,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         auth_state,
         cookie_expires_at_ms,
         cookie_session_only,
+        lightweight_chat,
+        cue_agents,
+        active_cue_agent_uid,
       });
     }
   }
@@ -689,6 +1061,90 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     {
       settings.silent_sync_interval_mins = interval.min(120) as u16;
     }
+    if let Some(proto) = settings_obj
+      .get("enableProtocolTransport")
+      .or_else(|| settings_obj.get("enable_protocol_transport"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.enable_protocol_transport = proto;
+    }
+    if let Some(notif) = settings_obj
+      .get("replyNotificationEnabled")
+      .or_else(|| settings_obj.get("reply_notification_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.reply_notification_enabled = notif;
+    }
+    if let Some(sound) = settings_obj
+      .get("replySoundEnabled")
+      .or_else(|| settings_obj.get("reply_sound_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.reply_sound_enabled = sound;
+    }
+    if let Some(preset) = settings_obj
+      .get("replySoundPreset")
+      .or_else(|| settings_obj.get("reply_sound_preset"))
+      .and_then(|v| v.as_str())
+    {
+      settings.reply_sound_preset = normalize_reply_sound_preset(preset);
+    }
+    if let Some(vol) = settings_obj
+      .get("replySoundVolume")
+      .or_else(|| settings_obj.get("reply_sound_volume"))
+      .and_then(|v| v.as_u64())
+    {
+      settings.reply_sound_volume = vol.min(100) as u8;
+    }
+    if let Some(name) = settings_obj
+      .get("replySoundCustomName")
+      .or_else(|| settings_obj.get("reply_sound_custom_name"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      settings.reply_sound_custom_name = Some(name.chars().take(120).collect());
+    }
+    if let Some(data_url) = settings_obj
+      .get("replySoundCustomDataUrl")
+      .or_else(|| settings_obj.get("reply_sound_custom_data_url"))
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| s.starts_with("data:audio/") && s.len() <= 2_900_000)
+    {
+      settings.reply_sound_custom_data_url = Some(data_url.to_string());
+    }
+    if settings.reply_sound_custom_data_url.is_none() {
+      settings.reply_sound_custom_name = None;
+    }
+    if let Some(zoom) = settings_obj
+      .get("uiZoomPercent")
+      .or_else(|| settings_obj.get("ui_zoom_percent"))
+      .and_then(|v| v.as_u64())
+    {
+      settings.ui_zoom_percent = normalize_ui_zoom_percent(zoom.min(u16::MAX as u64) as u16);
+    }
+    if let Some(bg_only) = settings_obj
+      .get("notifyOnlyWhenBackground")
+      .or_else(|| settings_obj.get("notify_only_when_background"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.notify_only_when_background = bg_only;
+    }
+    if let Some(relay_val) = settings_obj
+      .get("relayProxy")
+      .or_else(|| settings_obj.get("relay_proxy"))
+    {
+      if let Ok(parsed_relay) = serde_json::from_value::<RelayProxyConfig>(relay_val.clone()) {
+        settings.relay_proxy = RelayProxyConfig {
+          enabled: parsed_relay.enabled,
+          pool_id: parsed_relay.pool_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+          node_id: parsed_relay.node_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+          manual_url: parsed_relay.manual_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+          bypass_tun: parsed_relay.bypass_tun,
+        };
+      }
+    }
     if let Some(webdav_obj) = settings_obj.get("webdav").and_then(|v| v.as_object()) {
       if let Some(u) = webdav_obj.get("url").and_then(|v| v.as_str()) {
         settings.webdav.url = u.trim().to_string();
@@ -706,6 +1162,62 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .filter(|s| !s.is_empty())
       {
         settings.webdav.filename = f.to_string();
+      }
+      if let Some(v) = webdav_obj
+        .get("autoSyncEnabled")
+        .or_else(|| webdav_obj.get("auto_sync_enabled"))
+        .and_then(|v| v.as_bool())
+      {
+        settings.webdav.auto_sync_enabled = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("autoPullOnStartup")
+        .or_else(|| webdav_obj.get("auto_pull_on_startup"))
+        .and_then(|v| v.as_bool())
+      {
+        settings.webdav.auto_pull_on_startup = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("autoPushIntervalMins")
+        .or_else(|| webdav_obj.get("auto_push_interval_mins"))
+        .and_then(|v| v.as_u64())
+      {
+        settings.webdav.auto_push_interval_mins = v.clamp(1, 1440) as u16;
+      }
+      if let Some(v) = webdav_obj
+        .get("autoIncludeProxy")
+        .or_else(|| webdav_obj.get("auto_include_proxy"))
+        .and_then(|v| v.as_bool())
+      {
+        settings.webdav.auto_include_proxy = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("syncPassphrase")
+        .or_else(|| webdav_obj.get("sync_passphrase"))
+        .and_then(|v| v.as_str())
+      {
+        settings.webdav.sync_passphrase = v.to_string();
+      }
+      if let Some(v) = webdav_obj
+        .get("lastSyncAtMs")
+        .or_else(|| webdav_obj.get("last_sync_at_ms"))
+        .and_then(|v| v.as_u64())
+      {
+        settings.webdav.last_sync_at_ms = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("lastRemoteExportedAtMs")
+        .or_else(|| webdav_obj.get("last_remote_exported_at_ms"))
+        .and_then(|v| v.as_u64())
+      {
+        settings.webdav.last_remote_exported_at_ms = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("lastSyncStatus")
+        .or_else(|| webdav_obj.get("last_sync_status"))
+        .and_then(|v| v.as_str())
+      {
+        settings.webdav.last_sync_status = v.to_string();
       }
     }
   }
@@ -966,6 +1478,17 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+          let pending_approval = msg_obj
+            .get("pendingApproval")
+            .or_else(|| msg_obj.get("pending_approval"))
+            .and_then(|v| serde_json::from_value::<DirectApprovalRequest>(v.clone()).ok());
+          let status = if status == GroupReplyStatus::WaitingApproval && pending_approval.is_none() {
+            dirty = true;
+            error.get_or_insert_with(|| "上次授权请求状态不完整".to_string());
+            GroupReplyStatus::Error
+          } else {
+            status
+          };
           messages.push(GroupChatMessage {
             id: msg_id,
             role,
@@ -979,6 +1502,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             stage_label,
             hop_depth,
             auto_routed_channel,
+            media: Vec::new(),
+            pending_approval,
+            remote_id: None,
           });
         }
       }
@@ -1085,10 +1611,18 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .and_then(|v| v.as_str())
             .map(|s| s.trim().chars().take(120).collect())
             .unwrap_or_default();
-          if !role_str.is_empty() {
+          let cue_agent_uid = r_obj
+            .get("cueAgentUid")
+            .or_else(|| r_obj.get("cue_agent_uid"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+          if !role_str.is_empty() || cue_agent_uid.is_some() {
             member_roles.push(GroupMemberRole {
               member: m_key,
               role: role_str,
+              cue_agent_uid,
             });
           }
         }
@@ -1175,6 +1709,89 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     }
   }
 
+  let mut cue_direct_chats = root
+    .get("cueDirectChats")
+    .or_else(|| root.get("cue_direct_chats"))
+    .and_then(|v| serde_json::from_value::<Vec<CueDirectChatRecord>>(v.clone()).ok())
+    .unwrap_or_default();
+  cue_direct_chats.retain(|chat| {
+    let target_pid = chat.provider_id.clone().unwrap_or_else(ProviderId::cue);
+    let keep = if target_pid.is_external() {
+      external_agents.iter().any(|e| {
+        e.account_key()
+          == AccountKey {
+            provider_id: target_pid.clone(),
+            uuid: chat.account_uuid.clone(),
+          }
+      })
+    } else {
+      accounts
+        .iter()
+        .any(|a| a.provider_id == target_pid && a.uuid == chat.account_uuid)
+    };
+    if !keep {
+      dirty = true;
+    }
+    keep
+  });
+  for chat in &mut cue_direct_chats {
+    for msg in &mut chat.messages {
+      if matches!(
+        msg.status,
+        GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+      ) {
+        dirty = true;
+        if msg.content.trim().is_empty() {
+          msg.error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
+          msg.status = GroupReplyStatus::Error;
+        } else {
+          msg.status = GroupReplyStatus::Done;
+        }
+      } else if msg.status == GroupReplyStatus::WaitingApproval && msg.pending_approval.is_none() {
+        dirty = true;
+        msg.error.get_or_insert_with(|| "上次授权请求状态不完整".to_string());
+        msg.status = GroupReplyStatus::Error;
+      }
+    }
+    if chat.messages.len() > 80 {
+      let excess = chat.messages.len() - 80;
+      chat.messages.drain(..excess);
+      dirty = true;
+    }
+    for topic in &mut chat.archived_topics {
+      for msg in &mut topic.messages {
+        if matches!(
+          msg.status,
+          GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+        ) {
+          dirty = true;
+          if msg.content.trim().is_empty() {
+            msg.error.get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
+            msg.status = GroupReplyStatus::Error;
+          } else {
+            msg.status = GroupReplyStatus::Done;
+          }
+        }
+      }
+    }
+    if chat.archived_topics.len() > 30 {
+      chat.archived_topics.truncate(30);
+      dirty = true;
+    }
+  }
+
+  let proxy_pools = root
+    .get("proxyPools")
+    .or_else(|| root.get("proxy_pools"))
+    .and_then(|v| serde_json::from_value::<Vec<ProxyPool>>(v.clone()).ok())
+    .unwrap_or_default();
+
+  let prompt_templates = root
+    .get("promptTemplates")
+    .or_else(|| root.get("prompt_templates"))
+    .and_then(|v| serde_json::from_value::<Vec<PromptTemplate>>(v.clone()).ok())
+    .unwrap_or_else(default_prompt_templates);
+
   Ok((
     AccountsStoreFile {
       version: STORE_VERSION,
@@ -1184,6 +1801,10 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       pending_cleanup,
       group_chats,
       external_agents,
+      cue_direct_chats,
+      proxy_pools,
+      custom_providers,
+      prompt_templates,
       settings,
     },
     dirty,
@@ -1385,6 +2006,73 @@ mod tests {
     assert_eq!(store.accounts[1].alias, "gemini1");
     assert!(!store.settings.minimize_to_tray);
     assert_eq!(store.settings.global_shortcut, "Alt+Space");
+  }
+
+  #[test]
+  fn migrate_topics_templates_and_webdav_auto_sync() {
+    let raw = json!({
+      "version": 2,
+      "accounts": [
+        {
+          "providerId": "cue",
+          "uuid": "00000000-0000-4000-8000-000000000077",
+          "alias": "c1",
+          "authState": "authenticated"
+        }
+      ],
+      "cueDirectChats": [
+        {
+          "accountUuid": "00000000-0000-4000-8000-000000000077",
+          "activeTopicId": "t-cur",
+          "activeTopicTitle": "当前话题",
+          "archivedTopics": [
+            {
+              "id": "t-1",
+              "title": "旧话题",
+              "updatedAtMs": 1700000000000u64,
+              "messages": [
+                {
+                  "id": "m1",
+                  "role": "user",
+                  "content": "hello",
+                  "createdAtMs": 1700000000000u64,
+                  "status": "done"
+                }
+              ]
+            }
+          ],
+          "messages": []
+        }
+      ],
+      "promptTemplates": [
+        {
+          "id": "p1",
+          "shortcut": "tldr",
+          "title": "一句话总结",
+          "content": "请总结："
+        }
+      ],
+      "settings": {
+        "webdav": {
+          "url": "https://dav.example.com/dav/",
+          "autoSyncEnabled": true,
+          "autoPullOnStartup": false,
+          "autoPushIntervalMins": 5,
+          "autoIncludeProxy": true,
+          "syncPassphrase": "secret"
+        }
+      }
+    });
+    let (store, _) = migrate_from_value(raw).expect("migrate topics/templates/webdav");
+    assert_eq!(store.cue_direct_chats[0].active_topic_id.as_deref(), Some("t-cur"));
+    assert_eq!(store.cue_direct_chats[0].archived_topics.len(), 1);
+    assert_eq!(store.prompt_templates.len(), 1);
+    assert_eq!(store.prompt_templates[0].shortcut, "tldr");
+    assert!(store.settings.webdav.auto_sync_enabled);
+    assert!(!store.settings.webdav.auto_pull_on_startup);
+    assert_eq!(store.settings.webdav.auto_push_interval_mins, 5);
+    assert!(store.settings.webdav.auto_include_proxy);
+    assert_eq!(store.settings.webdav.sync_passphrase, "secret");
   }
 
   #[test]
@@ -1621,5 +2309,132 @@ mod tests {
     let (migrated_auto, _) = migrate_from_value(with_auto).expect("migrate settings with autoApprove");
     assert!(!migrated_auto.settings.minimize_to_tray);
     assert!(migrated_auto.settings.auto_approve);
+  }
+
+  #[test]
+  fn migrate_lightweight_chat_and_multi_provider_direct_chats() {
+    let raw = json!({
+      "version": 2,
+      "accounts": [
+        {
+          "providerId": "cue",
+          "uuid": "00000000-0000-4000-8000-000000000061",
+          "alias": "c1",
+          "authState": "authenticated"
+        },
+        {
+          "providerId": "hark",
+          "uuid": "00000000-0000-4000-8000-000000000062",
+          "alias": "h1",
+          "authState": "authenticated",
+          "lightweightChat": true
+        },
+        {
+          "providerId": "muse",
+          "uuid": "00000000-0000-4000-8000-000000000063",
+          "alias": "m1",
+          "authState": "authenticated",
+          "lightweight_chat": true
+        }
+      ],
+      "cueDirectChats": [
+        {
+          "accountUuid": "00000000-0000-4000-8000-000000000061",
+          "messages": []
+        },
+        {
+          "providerId": "hark",
+          "accountUuid": "00000000-0000-4000-8000-000000000062",
+          "threadUrl": "https://app.hark.com/chat/1",
+          "messages": []
+        },
+        {
+          "providerId": "muse",
+          "accountUuid": "00000000-0000-4000-8000-000000000099",
+          "messages": []
+        }
+      ]
+    });
+
+    let (store, _) = migrate_from_value(raw).expect("migrate lightweight direct chats");
+    assert!(!store.accounts[0].lightweight_chat);
+    assert!(store.accounts[1].lightweight_chat);
+    assert!(store.accounts[2].lightweight_chat);
+    assert_eq!(store.cue_direct_chats.len(), 2);
+    assert_eq!(store.cue_direct_chats[0].provider_id, None);
+    assert_eq!(
+      store.cue_direct_chats[1].provider_id,
+      Some(crate::providers::ProviderId::hark())
+    );
+  }
+
+  #[test]
+  fn migrate_notification_settings_defaults_and_preserves_overrides() {
+    let legacy = json!({
+      "version": 2,
+      "accounts": [],
+      "settings": { "minimizeToTray": true }
+    });
+    let (migrated, _) = migrate_from_value(legacy).expect("migrate legacy settings");
+    assert!(migrated.settings.reply_notification_enabled);
+    assert_eq!(migrated.settings.ui_zoom_percent, 100);
+    assert!(migrated.settings.reply_sound_enabled);
+    assert_eq!(migrated.settings.reply_sound_preset, "crystal");
+    assert_eq!(migrated.settings.reply_sound_volume, 85);
+    assert!(migrated.settings.reply_sound_custom_name.is_none());
+    assert!(migrated.settings.reply_sound_custom_data_url.is_none());
+    assert!(!migrated.settings.notify_only_when_background);
+
+    let custom = json!({
+      "version": 2,
+      "accounts": [],
+      "settings": {
+        "uiZoomPercent": 85,
+        "replyNotificationEnabled": false,
+        "replySoundEnabled": false,
+        "replySoundPreset": "marimba",
+        "replySoundVolume": 95,
+        "replySoundCustomName": "ding.wav",
+        "replySoundCustomDataUrl": "data:audio/wav;base64,AAAA",
+        "notifyOnlyWhenBackground": true
+      }
+    });
+    let (migrated_custom, _) = migrate_from_value(custom).expect("migrate custom notification settings");
+    assert!(!migrated_custom.settings.reply_notification_enabled);
+    assert_eq!(migrated_custom.settings.ui_zoom_percent, 85);
+    assert!(!migrated_custom.settings.reply_sound_enabled);
+    assert_eq!(migrated_custom.settings.reply_sound_preset, "marimba");
+    assert_eq!(migrated_custom.settings.reply_sound_volume, 95);
+    assert_eq!(migrated_custom.settings.reply_sound_custom_name.as_deref(), Some("ding.wav"));
+    assert_eq!(
+      migrated_custom.settings.reply_sound_custom_data_url.as_deref(),
+      Some("data:audio/wav;base64,AAAA")
+    );
+    assert!(migrated_custom.settings.notify_only_when_background);
+
+    let invalid_preset = json!({
+      "version": 2,
+      "accounts": [],
+      "settings": {
+        "replySoundPreset": "unknown-tone"
+      }
+    });
+    let (migrated_invalid, _) = migrate_from_value(invalid_preset).expect("migrate invalid preset");
+    assert_eq!(migrated_invalid.settings.reply_sound_preset, "crystal");
+
+    let zoom_clamp = json!({
+      "version": 2,
+      "accounts": [],
+      "settings": { "uiZoomPercent": 40 }
+    });
+    let (migrated_low, _) = migrate_from_value(zoom_clamp).expect("migrate low zoom");
+    assert_eq!(migrated_low.settings.ui_zoom_percent, 70);
+    let zoom_high = json!({
+      "version": 2,
+      "accounts": [],
+      "settings": { "uiZoomPercent": 220 }
+    });
+    let (migrated_high, _) = migrate_from_value(zoom_high).expect("migrate high zoom");
+    assert_eq!(migrated_high.settings.ui_zoom_percent, 150);
   }
 }

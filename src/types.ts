@@ -25,6 +25,54 @@ export interface WebDavConfig {
   username: string;
   password: string;
   filename: string;
+  autoSyncEnabled?: boolean;
+  autoPullOnStartup?: boolean;
+  autoPushIntervalMins?: number;
+  autoIncludeProxy?: boolean;
+  syncPassphrase?: string;
+  lastSyncAtMs?: number;
+  lastRemoteExportedAtMs?: number;
+  lastSyncStatus?: string;
+}
+
+export interface DirectChatTopic {
+  id: string;
+  title: string;
+  threadUrl?: string | null;
+  lastRemoteEventId?: string | null;
+  updatedAtMs: number;
+  messages: GroupChatMessage[];
+}
+
+export interface PromptTemplate {
+  id: string;
+  shortcut: string;
+  title: string;
+  content: string;
+}
+
+export interface CustomProviderRecord {
+  id: string;
+  name: string;
+  shortName: string;
+  entryUrl: string;
+  allowedHosts: string[];
+  createdAtMs: number;
+}
+
+export interface NotificationClickTarget {
+  kind: "direct" | "group" | "test" | string;
+  providerId: string | null;
+  accountUuid: string | null;
+  groupId: string | null;
+}
+
+export interface RelayProxyConfig {
+  enabled: boolean;
+  poolId?: string | null;
+  nodeId?: string | null;
+  manualUrl?: string | null;
+  bypassTun?: boolean;
 }
 
 export interface AppSettings {
@@ -33,7 +81,29 @@ export interface AppSettings {
   autoApprove: boolean;
   isolateSameProxyKeepAlive: boolean;
   silentSyncIntervalMins: number;
+  enableProtocolTransport?: boolean;
+  uiZoomPercent?: number;
+  replyNotificationEnabled?: boolean;
+  replySoundEnabled?: boolean;
+  replySoundPreset?: string;
+  replySoundVolume?: number;
+  replySoundCustomName?: string | null;
+  replySoundCustomDataUrl?: string | null;
+  notifyOnlyWhenBackground?: boolean;
+  relayProxy?: RelayProxyConfig;
   webdav?: WebDavConfig;
+}
+
+export interface AiReplyNotificationPayload {
+  kind: "direct" | "group" | "test";
+  title: string;
+  body: string;
+  providerId: string | null;
+  accountUuid: string | null;
+  groupId: string | null;
+  playSound: boolean;
+  showPopup: boolean;
+  onlyWhenBackground: boolean;
 }
 
 export interface ProxyTestResult {
@@ -43,6 +113,9 @@ export interface ProxyTestResult {
   targetHost: string;
   usedProxy: boolean;
   message: string;
+  exitIp?: string;
+  exitLocation?: string;
+  routeLabel?: string;
 }
 
 export interface QuotaDetail {
@@ -56,6 +129,39 @@ export interface QuotaDetail {
   extraUsedPercent: number | null;
 }
 
+export interface SubscriptionNode {
+  id: string;
+  name: string;
+  protocol: string;
+  server: string;
+  port: number;
+  outbound: unknown;
+  enabled: boolean;
+}
+
+export interface ProxyPool {
+  id: string;
+  name: string;
+  proxies: string[];
+  timezone: string | null;
+  subscriptionUrl?: string | null;
+  nodeFilter?: string | null;
+  subscriptionNodes?: SubscriptionNode[];
+  subscriptionUpdatedAtMs?: number | null;
+  bypassTun?: boolean;
+}
+
+export interface CueAgentProfile {
+  agentUid: string;
+  sessionUid: string;
+  name: string;
+  description?: string | null;
+  avatarUrl?: string | null;
+  isManus: boolean;
+  isCustom?: boolean;
+  rolePrompt?: string | null;
+}
+
 export interface AccountRecord {
   providerId: ProviderId;
   uuid: string;
@@ -63,6 +169,9 @@ export interface AccountRecord {
   createdAtMs: number;
   autoAlias: boolean;
   proxyUrl: string | null;
+  proxyViaRelay?: boolean;
+  proxyPoolId?: string | null;
+  proxyPoolNodeId?: string | null;
   timezone: string | null;
   avatarUrl: string | null;
   quotaText: string | null;
@@ -71,6 +180,9 @@ export interface AccountRecord {
   authState: AuthState;
   cookieExpiresAtMs: number | null;
   cookieSessionOnly: boolean;
+  lightweightChat?: boolean;
+  cueAgents?: CueAgentProfile[];
+  activeCueAgentUid?: string | null;
 }
 
 export interface ConflictItem {
@@ -82,6 +194,7 @@ export type GroupReplyStatus =
   | "queued"
   | "sending"
   | "streaming"
+  | "waiting_approval"
   | "done"
   | "needs_auth"
   | "error";
@@ -97,6 +210,7 @@ export interface GroupSharedSkill {
 export interface GroupMemberRole {
   member: AccountKey;
   role: string;
+  cueAgentUid?: string | null;
 }
 
 export type GroupWorkflowMode = "parallel" | "review" | "a2a_relay";
@@ -147,6 +261,37 @@ export interface SiteAdaptersSnapshot {
   overrideJson: string;
 }
 
+export interface GroupMediaAttachment {
+  kind: "image" | "video" | "file" | string;
+  url: string;
+  mimeType?: string | null;
+  name?: string | null;
+}
+
+export interface DirectApprovalOption {
+  label: string;
+  decision: string;
+  destructive: boolean;
+}
+
+export interface DirectApprovalRequest {
+  provider: string;
+  approvalId: string;
+  conversationId?: string | null;
+  dispatchId?: string | null;
+  displayHint?: string | null;
+  messageRevision?: number | null;
+  summary: string;
+  options: DirectApprovalOption[];
+}
+
+export interface DirectUploadAttachment {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+  size: number;
+}
+
 export interface GroupChatMessage {
   id: string;
   role: "user" | "assistant" | string;
@@ -160,6 +305,8 @@ export interface GroupChatMessage {
   stageLabel?: string | null;
   hopDepth?: number;
   autoRoutedChannel?: string | null;
+  media?: GroupMediaAttachment[];
+  pendingApproval?: DirectApprovalRequest | null;
 }
 
 export interface GroupChatRecord {
@@ -174,6 +321,16 @@ export interface GroupChatRecord {
   workflowMode?: GroupWorkflowMode;
   maxRelayHops?: number;
   threadBindings?: GroupThreadBinding[];
+}
+
+export interface CueDirectChatRecord {
+  providerId?: ProviderId | null;
+  accountUuid: string;
+  threadUrl?: string | null;
+  activeTopicId?: string | null;
+  activeTopicTitle?: string | null;
+  archivedTopics?: DirectChatTopic[];
+  messages: GroupChatMessage[];
 }
 
 export interface AccountPageError {
@@ -201,8 +358,17 @@ export interface ManagerSnapshot {
   groupChats: GroupChatRecord[];
   activeGroupId: string | null;
   externalAgents: ExternalAgentRecord[];
+  cueDirectChats?: CueDirectChatRecord[];
+  proxyPools?: ProxyPool[];
   accountErrors?: AccountPageError[];
+  cueBrowserWaitingUuid?: string | null;
+  harkBrowserWaitingUuid?: string | null;
+  dotBrowserWaitingUuid?: string | null;
+  dotOauthAuthorizeUrl?: string | null;
   officialRelayUrl?: string | null;
+  protocolCaptureEnabled?: boolean;
+  customProviders?: CustomProviderRecord[];
+  promptTemplates?: PromptTemplate[];
 }
 
 export interface UpdateCheckResult {
@@ -292,3 +458,4 @@ export interface WebDavPushResult {
   cookieAccountCount: number;
   sizeBytes: number;
 }
+

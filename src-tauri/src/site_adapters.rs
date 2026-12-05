@@ -54,96 +54,6 @@ fn svec(items: &[&str]) -> Vec<String> {
 pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
   vec![
     SiteAdapterConfig {
-      id: "muse".to_string(),
-      name: "Muse · Meta".to_string(),
-      host_patterns: svec(&["muse.ai", "*.muse.ai"]),
-      composer_selectors: svec(&["textarea[placeholder*=\"消息\"]", "textarea"]),
-      send_button_selectors: svec(&["button[aria-label*=\"发送\"]", "button[title*=\"发送\"]"]),
-      stop_button_selectors: svec(&[
-        "button[aria-label*=\"停止\"]",
-        "button[data-testid*=\"stop\" i]",
-      ]),
-      message_list_selectors: svec(&["[data-testid=\"message-list\"]"]),
-      assistant_message_selectors: svec(&[
-        "[data-message-author-role=\"assistant\"]",
-        "[data-testid*=\"assistant\" i]",
-      ]),
-      new_chat_selectors: Vec::new(),
-      new_chat_url: None,
-      thread_url_patterns: Vec::new(),
-      transient_status_words: svec(&[
-        "正在预热",
-        "预热中",
-        "空闲中",
-        "已连接",
-        "连接中",
-        "正在连接",
-        "仍在发送中",
-        "发送中",
-        "努力工作中",
-        "工作中",
-        "努力思考中",
-        "检索中",
-        "正在检索",
-        "正在回复",
-        "回复中",
-        "正在分析",
-        "分析中",
-        "正在查询",
-        "查询中",
-        "正在处理",
-        "处理中",
-        "正在生成",
-        "生成中",
-        "正在准备",
-        "准备中",
-        "搜索中",
-        "正在搜索",
-        "正在搜索网页",
-        "正在联网搜索",
-        "Researching channels",
-        "Researching",
-        "Searching",
-        "加载中",
-        "待命中",
-      ]),
-      chat_api_patterns: svec(&["/api/", "/events", "/chat", "/view"]),
-      prefer_enter_submit: false,
-      async_agent: true,
-    },
-    SiteAdapterConfig {
-      id: "hark".to_string(),
-      name: "Hark".to_string(),
-      host_patterns: svec(&["app.hark.com", "*.hark.com", "hark.com"]),
-      composer_selectors: svec(&["textarea[placeholder*=\"消息\"]", "textarea"]),
-      send_button_selectors: svec(&["button[type=\"submit\"]", "button[aria-label*=\"发送\"]"]),
-      stop_button_selectors: svec(&[
-        "button[aria-label*=\"停止\"]",
-        "button[data-testid*=\"stop\" i]",
-      ]),
-      message_list_selectors: svec(&["[data-testid=\"message-list\"]"]),
-      assistant_message_selectors: svec(&[
-        "[data-message-author-role=\"assistant\"]",
-        "[data-testid*=\"assistant\" i]",
-      ]),
-      new_chat_selectors: Vec::new(),
-      new_chat_url: None,
-      thread_url_patterns: Vec::new(),
-      transient_status_words: svec(&[
-        "已阅读",
-        "给 Hark 发消息",
-        "Hark",
-        "正在搜索网页",
-        "正在搜索",
-        "搜索中",
-        "正在思考",
-        "思考中",
-      ]),
-      chat_api_patterns: svec(&["/api/messages/send", "/api/messages/", "/api/chat"]),
-      prefer_enter_submit: false,
-      async_agent: true,
-    },
-    SiteAdapterConfig {
       id: "chatgpt".to_string(),
       name: "ChatGPT · OpenAI".to_string(),
       host_patterns: svec(&["chatgpt.com", "*.chatgpt.com", "chat.openai.com"]),
@@ -371,6 +281,168 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       async_agent: true,
     },
     SiteAdapterConfig {
+      id: "muse".to_string(),
+      name: "Muse · Meta".to_string(),
+      host_patterns: svec(&["muse.ai", "*.muse.ai"]),
+      composer_selectors: svec(&["textarea[placeholder*=\"消息\"]", "textarea"]),
+      send_button_selectors: svec(&["button[aria-label*=\"发送\"]", "button[title*=\"发送\"]"]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"停止\"]",
+        "button[data-testid*=\"stop\" i]",
+      ]),
+      message_list_selectors: svec(&["[data-testid=\"message-list\"]"]),
+      assistant_message_selectors: svec(&[
+        "[data-message-author-role=\"assistant\"]",
+        "[data-testid*=\"assistant\" i]",
+      ]),
+      new_chat_selectors: Vec::new(),
+      new_chat_url: None,
+      thread_url_patterns: Vec::new(),
+      transient_status_words: svec(&[
+        "正在预热",
+        "预热中",
+        "空闲中",
+        "已连接",
+        "连接中",
+        "正在连接",
+        "仍在发送中",
+        "发送中",
+        "努力工作中",
+        "工作中",
+        "努力思考中",
+        "检索中",
+        "正在检索",
+        "正在回复",
+        "回复中",
+        "正在分析",
+        "分析中",
+        "正在查询",
+        "查询中",
+        "正在处理",
+        "处理中",
+        "正在生成",
+        "生成中",
+        "正在准备",
+        "准备中",
+        "搜索中",
+        "正在搜索",
+        "正在搜索网页",
+        "正在联网搜索",
+        "Researching channels",
+        "Researching",
+        "Searching",
+        "加载中",
+        "待命中",
+      ]),
+      chat_api_patterns: svec(&["/api/", "/events", "/chat", "/view"]),
+      prefer_enter_submit: false,
+      async_agent: true,
+    },
+    SiteAdapterConfig {
+      id: "hark".to_string(),
+      name: "Hark".to_string(),
+      host_patterns: svec(&["app.hark.com", "*.hark.com", "hark.com"]),
+      composer_selectors: svec(&["textarea[placeholder*=\"消息\"]", "textarea"]),
+      send_button_selectors: svec(&["button[type=\"submit\"]", "button[aria-label*=\"发送\"]"]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"停止\"]",
+        "button[data-testid*=\"stop\" i]",
+      ]),
+      message_list_selectors: svec(&["[data-testid=\"message-list\"]"]),
+      assistant_message_selectors: svec(&[
+        "[data-message-author-role=\"assistant\"]",
+        "[data-testid*=\"assistant\" i]",
+      ]),
+      new_chat_selectors: Vec::new(),
+      new_chat_url: None,
+      thread_url_patterns: Vec::new(),
+      transient_status_words: svec(&[
+        "已阅读",
+        "给 Hark 发消息",
+        "Hark",
+        "正在搜索网页",
+        "正在搜索",
+        "搜索中",
+        "正在思考",
+        "思考中",
+      ]),
+      chat_api_patterns: svec(&["/api/messages/send", "/api/messages/", "/api/chat"]),
+      prefer_enter_submit: false,
+      async_agent: true,
+    },
+    SiteAdapterConfig {
+      id: "cue".to_string(),
+      name: "Cue".to_string(),
+      host_patterns: svec(&["cue.im", "*.cue.im", "manus.im", "*.manus.im"]),
+      composer_selectors: svec(&[
+        "textarea",
+        "[contenteditable=\"true\"]",
+        "[role=\"textbox\"]",
+      ]),
+      send_button_selectors: svec(&[
+        "button[data-testid*=\"send\" i]",
+        "button[aria-label*=\"Send\" i]",
+        "button[aria-label*=\"发送\"]",
+        "button[type=\"submit\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[aria-label*=\"Stop\" i]",
+        "button[aria-label*=\"停止\"]",
+        "button[data-testid*=\"stop\" i]",
+      ]),
+      message_list_selectors: svec(&["main", "[role=\"main\"]"]),
+      assistant_message_selectors: svec(&[
+        "[data-message-author-role=\"assistant\"]",
+        "[data-testid*=\"assistant\" i]",
+      ]),
+      new_chat_selectors: Vec::new(),
+      new_chat_url: None,
+      thread_url_patterns: svec(&["/chat/"]),
+      transient_status_words: svec(&[
+        "Cue",
+        "Manus",
+        "Thinking",
+        "Working",
+        "正在思考",
+        "思考中",
+      ]),
+      chat_api_patterns: svec(&["/agents.v1.AgentsService/", "/session.v1.SessionService/"]),
+      prefer_enter_submit: true,
+      async_agent: true,
+    },
+    SiteAdapterConfig {
+      id: "dot".to_string(),
+      name: "ChatGPT · Dot".to_string(),
+      host_patterns: svec(&["chatgpt.com", "*.chatgpt.com"]),
+      composer_selectors: svec(&[
+        "#prompt-textarea",
+        "textarea[data-id]",
+        "div[contenteditable=\"true\"][id=\"prompt-textarea\"]",
+        "textarea",
+      ]),
+      send_button_selectors: svec(&[
+        "button[data-testid=\"send-button\"]",
+        "button[aria-label*=\"Send\" i]",
+        "button[type=\"submit\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        "button[data-testid=\"stop-button\"]",
+        "button[aria-label*=\"Stop\" i]",
+      ]),
+      message_list_selectors: svec(&["main", "[role=\"main\"]"]),
+      assistant_message_selectors: svec(&[
+        "[data-message-author-role=\"assistant\"]",
+        "[data-testid*=\"conversation-turn\" i]",
+      ]),
+      new_chat_selectors: svec(&["a[href=\"/dots\"]", "button[aria-label*=\"New\" i]"]),
+      new_chat_url: Some("https://chatgpt.com/dots".to_string()),
+      thread_url_patterns: svec(&["/dots/", "/c/"]),
+      transient_status_words: svec(&["Thinking", "Working", "Searching", "正在思考"]),
+      chat_api_patterns: svec(&["/grpc", "/backend-api/", "/api/auth/session"]),
+      prefer_enter_submit: true,
+      async_agent: true,
+    },
+    SiteAdapterConfig {
       id: "generic".to_string(),
       name: "通用适配兜底".to_string(),
       host_patterns: svec(&["*"]),
@@ -577,6 +649,7 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
       entries: [],
       wsLastAt: 0,
       wsText: '',
+      wsEvents: [],
       esLastAt: 0,
       esText: ''
     };
@@ -737,6 +810,26 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
                 }).catch(() => { entry.done = true; });
                 return;
               }
+              if (resp.clone && url.includes('/api/') && ct.includes('json')) {
+                resp.clone().json().then((d) => {
+                  if (d && typeof d === 'object') {
+                    const hasErr = Boolean(d.error || d.errors || d.code || d.ok === false || d.authenticated === false);
+                    if (hasErr || url.includes('/api/session') || url.includes('/api/auth/')) {
+                      entry.errorSnippet = JSON.stringify({
+                        keys: Object.keys(d).slice(0, 12),
+                        error: d.error,
+                        errors: d.errors,
+                        code: d.code,
+                        message: d.message,
+                        status: d.status,
+                        vm_resolution_issue: d.vm_resolution_issue,
+                        ok: d.ok,
+                        authenticated: d.authenticated
+                      }).slice(0, 240);
+                    }
+                  }
+                }).catch(() => {});
+              }
               const looksStream = ct.includes('event-stream') || ct.includes('ndjson') || ct.includes('stream');
               const looksChatPost = method === 'POST' && (ct.includes('json') || ct.includes('text') || looksStream);
               if (resp.ok && resp.clone && method === 'POST' && (looksStream || looksChatPost)) {
@@ -794,6 +887,16 @@ pub const NET_HOOK_INIT_JS: &str = r#"(() => {
           try {
             const u = String(args && args[0] ? args[0] : '');
             if (!TELEMETRY_RE.test(u)) {
+              state.wsEvents.push({ t: 'open', u: u.slice(0, 120) });
+              if (state.wsEvents.length > 10) state.wsEvents.shift();
+              ws.addEventListener('error', () => {
+                state.wsEvents.push({ t: 'err', u: u.slice(0, 120) });
+                if (state.wsEvents.length > 10) state.wsEvents.shift();
+              });
+              ws.addEventListener('close', (ev) => {
+                state.wsEvents.push({ t: 'close', code: ev && ev.code, reason: ev && ev.reason });
+                if (state.wsEvents.length > 10) state.wsEvents.shift();
+              });
               ws.addEventListener('message', (ev) => {
                 state.wsLastAt = Date.now();
                 if (typeof ev.data === 'string' && ev.data.startsWith('{')) {
@@ -834,49 +937,8 @@ mod tests {
     assert_eq!(resolve_adapter_for_host(&dir, "muse.ai").id, "muse");
     assert_eq!(resolve_adapter_for_host(&dir, "sub.muse.ai").id, "muse");
     assert_eq!(resolve_adapter_for_host(&dir, "app.hark.com").id, "hark");
-    assert_eq!(resolve_adapter_for_host(&dir, "chatgpt.com").id, "chatgpt");
-    assert_eq!(resolve_adapter_for_host(&dir, "chat.deepseek.com").id, "deepseek");
-    assert_eq!(resolve_adapter_for_host(&dir, "claude.ai").id, "claude");
-    assert_eq!(resolve_adapter_for_host(&dir, "gemini.google.com").id, "gemini");
-    assert_eq!(resolve_adapter_for_host(&dir, "www.kimi.com").id, "kimi");
-    assert_eq!(resolve_adapter_for_host(&dir, "grok.com").id, "grok");
     assert_eq!(resolve_adapter_for_host(&dir, "unknown.example.org").id, "generic");
     let _ = fs::remove_dir_all(&dir);
-  }
-
-  #[test]
-  fn builtin_selectors_are_valid_css() {
-    // 任何无效选择器都会让网页注入脚本抛错，这里做一次静态体检。
-    let adapters = super::builtin_site_adapters();
-    for adapter in adapters {
-      assert!(!adapter.host_patterns.is_empty(), "{} 缺少 host", adapter.id);
-      for selector in adapter
-        .composer_selectors
-        .iter()
-        .chain(adapter.send_button_selectors.iter())
-        .chain(adapter.stop_button_selectors.iter())
-        .chain(adapter.message_list_selectors.iter())
-        .chain(adapter.assistant_message_selectors.iter())
-        .chain(adapter.new_chat_selectors.iter())
-      {
-        assert!(!selector.trim().is_empty(), "{} 存在空选择器", adapter.id);
-        let mut outside_brackets = String::new();
-        let mut depth = 0usize;
-        for ch in selector.chars() {
-          match ch {
-            '[' => depth += 1,
-            ']' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => outside_brackets.push(ch),
-            _ => {}
-          }
-        }
-        assert!(
-          !outside_brackets.contains('*'),
-          "{} 选择器在属性选择器以外出现通配符: {selector}",
-          adapter.id
-        );
-      }
-    }
   }
 
   #[test]

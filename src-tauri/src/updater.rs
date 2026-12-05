@@ -285,9 +285,8 @@ fn extract_sha256_digest(raw: Option<&str>) -> Option<String> {
   }
 }
 
-#[cfg(desktop)]
 fn build_http_client(user_agent: &str, timeout_secs: u64) -> Result<reqwest::Client, String> {
-  reqwest::Client::builder()
+  crate::platform::new_reqwest_client_builder()
     .user_agent(user_agent)
     .connect_timeout(std::time::Duration::from_secs(15))
     .timeout(std::time::Duration::from_secs(timeout_secs))
@@ -955,5 +954,11 @@ mod tests {
     assert!(validate_download_url("https://github.com/ldjx7/multi-agent-account-manager/releases/download/v0.1.10/app.dmg").is_err());
     assert!(validate_download_url("http://github.com/idukang/genjudi/releases/download/v0.1.10/app.dmg").is_err());
     assert!(validate_download_url("https://evil.example.com/app.dmg").is_err());
+  }
+
+  #[test]
+  fn rejects_private_hosts() {
+    assert!(validate_download_url("https://127.0.0.1/app.dmg").is_err());
+    assert!(validate_download_url("https://10.0.0.5/app.dmg").is_err());
   }
 }
