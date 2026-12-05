@@ -3,7 +3,8 @@ use crate::group_transport::ResolvedMemberTransport;
 use crate::platform::{self, current_platform_name, ProxyTestResult};
 use crate::providers::{
   all_provider_infos_with_custom, classify_top_level_url, is_verified_callback_origin,
-  resolve_provider_with_custom, NavigationDecision, ProviderId, ProviderInfo, ProviderSpec,
+  resolve_provider, resolve_provider_with_custom, NavigationDecision, ProviderId, ProviderInfo,
+  ProviderSpec,
 };
 #[cfg(desktop)]
 use crate::site_adapters::SiteAdapterConfig;
@@ -5372,6 +5373,7 @@ impl SessionManager {
   }
 
   fn snapshot_from_locked(locked: &InnerState) -> ManagerSnapshot {
+    crate::providers::sync_custom_providers(&locked.store.custom_providers);
     let (active_account, switching_account) = match &locked.active_slot {
       Some(slot) if slot.committed => (Some(slot.account_key.clone()), None),
       Some(slot) => (None, Some(slot.account_key.clone())),
@@ -14417,9 +14419,10 @@ impl SessionManager {
 
       if !payload.custom_providers.is_empty() {
         for cp in payload.custom_providers {
-          let Some(pid) = ProviderId::parse(&cp.id).filter(|p| p.is_custom()) else {
+          let pid = cp.id.clone();
+          if !pid.is_custom() {
             continue;
-          };
+          }
           let Ok(parsed) = Url::parse(cp.entry_url.trim()) else {
             continue;
           };
@@ -14430,7 +14433,7 @@ impl SessionManager {
             .store
             .custom_providers
             .iter()
-            .any(|existing| existing.id == pid.as_str())
+            .any(|existing| existing.id == pid)
             && locked.store.custom_providers.len() < 30
           {
             locked.store.custom_providers.push(cp);
@@ -21988,6 +21991,9 @@ impl SessionManager {
           stage_label: None,
           hop_depth: 0,
           auto_routed_channel: None,
+          media: Vec::new(),
+          pending_approval: None,
+          remote_id: None,
         });
 
       let mut jobs: Vec<(AccountKey, String)> = Vec::new();
@@ -22017,6 +22023,9 @@ impl SessionManager {
             stage_label: None,
             hop_depth: 0,
             auto_routed_channel: None,
+            media: Vec::new(),
+            pending_approval: None,
+            remote_id: None,
           });
         if is_api_member {
           jobs.push((member_key, reply_id));

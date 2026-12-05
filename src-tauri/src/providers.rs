@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::{OnceLock, RwLock};
 use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -79,10 +80,6 @@ impl ProviderId {
     self.0.starts_with("custom-") && self.0.len() > "custom-".len()
   }
 
-  pub fn is_custom(&self) -> bool {
-    self.0.starts_with("custom-")
-  }
-
   #[cfg_attr(not(desktop), allow(dead_code))]
   pub fn is_web_provider(&self) -> bool {
     self.is_builtin() || self.is_custom()
@@ -126,8 +123,6 @@ pub struct ProviderInfo {
   pub homepage_url: String,
   pub callback_origins: Vec<String>,
   pub verified_methods: Vec<String>,
-  #[serde(default)]
-  pub is_custom: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -403,19 +398,39 @@ pub fn all_provider_infos_with_custom(
   list
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+/// 轻量只读缓存：上游部分调用点只能拿到 ProviderId（没有 store 锁），
+/// 由 `sync_custom_providers` 在每次快照/增删改后刷新，失败时退回内置服务。
+static CUSTOM_PROVIDERS_REGISTRY: OnceLock<RwLock<Vec<ProviderSpec>>> = OnceLock::new();
+
+fn custom_registry() -> &'static RwLock<Vec<ProviderSpec>> {
+  CUSTOM_PROVIDERS_REGISTRY.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+pub fn sync_custom_providers(records: &[crate::storage::CustomProviderRecord]) {
+  let specs: Vec<ProviderSpec> = records.iter().filter_map(build_custom_provider_spec).collect();
+  if let Ok(mut guard) = custom_registry().write() {
+    *guard = specs;
+  }
+}
+
 pub fn resolve_provider(id: &ProviderId) -> Option<ProviderSpec> {
-  resolve_provider_with_custom(id, &[])
+  if id.is_builtin() {
+    return builtin_provider_specs()
+      .into_iter()
+      .find(|p| &p.info.id == id);
+  }
+  if id.is_custom() {
+    if let Ok(guard) = custom_registry().read() {
+      return guard.iter().find(|p| &p.info.id == id).cloned();
+    }
+  }
+  None
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn all_provider_infos() -> Vec<ProviderInfo> {
   all_provider_infos_with_custom(&[])
 }
-
-/// 自定义服务以持久化记录为准，每次按记录解析，无需缓存同步。
-/// 保留此入口以兼容上游在增删改后调用的同步点。
-pub fn sync_custom_providers(_records: &[crate::storage::CustomProviderRecord]) {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavigationDecision {

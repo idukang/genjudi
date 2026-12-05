@@ -636,8 +636,6 @@ pub struct CueDirectChatRecord {
 pub struct AccountsStoreFile {
   pub version: u32,
   pub accounts: Vec<AccountRecord>,
-  #[serde(default)]
-  pub custom_providers: Vec<CustomProviderRecord>,
   pub last_committed: Option<AccountKey>,
   pub pending_cleanup: Vec<AccountKey>,
   #[serde(default)]
@@ -668,7 +666,6 @@ impl Default for AccountsStoreFile {
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
-      custom_providers: Vec::new(),
       prompt_templates: default_prompt_templates(),
       settings: AppSettings::default(),
     }
@@ -1796,7 +1793,6 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     AccountsStoreFile {
       version: STORE_VERSION,
       accounts,
-      custom_providers,
       last_committed,
       pending_cleanup,
       group_chats,
