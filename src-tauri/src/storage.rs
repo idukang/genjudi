@@ -30,11 +30,24 @@ fn default_auto_push_interval_mins() -> u16 {
   10
 }
 
-/// WebDAV 云同步配置。凭据只保存在本机应用数据目录里的 store 文件内，
-/// 不上传、不外发；同步包本身在本地加密后才写入网盘。
+/// 云同步配置（WebDAV / 私有 Gist / 自建 Cloudflare 槽位 / 自定义 HTTP）。
+/// 凭据只保存在本机应用数据目录里的 store 文件内，不上传、不外发；
+/// 同步包本身在本地加密后才写入云端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudSyncProvider {
+  #[default]
+  Webdav,
+  Http,
+  Cloudflare,
+  GithubGist,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebDavConfig {
+  #[serde(default)]
+  pub provider: CloudSyncProvider,
   #[serde(default)]
   pub url: String,
   #[serde(default)]
@@ -44,9 +57,21 @@ pub struct WebDavConfig {
   #[serde(default = "default_webdav_filename")]
   pub filename: String,
   #[serde(default)]
+  pub auth_header_name: String,
+  #[serde(default)]
+  pub auth_token: String,
+  #[serde(default)]
+  pub gist_id: String,
+  #[serde(default)]
+  pub slot_id: String,
+  #[serde(default)]
   pub auto_sync_enabled: bool,
   #[serde(default = "default_true")]
   pub auto_pull_on_startup: bool,
+  #[serde(default = "default_true")]
+  pub auto_push_on_auth: bool,
+  #[serde(default = "default_true")]
+  pub auto_pull_on_resume: bool,
   #[serde(default = "default_auto_push_interval_mins")]
   pub auto_push_interval_mins: u16,
   #[serde(default)]
@@ -64,12 +89,19 @@ pub struct WebDavConfig {
 impl Default for WebDavConfig {
   fn default() -> Self {
     Self {
+      provider: CloudSyncProvider::Webdav,
       url: String::new(),
       username: String::new(),
       password: String::new(),
       filename: default_webdav_filename(),
+      auth_header_name: String::new(),
+      auth_token: String::new(),
+      gist_id: String::new(),
+      slot_id: "default".to_string(),
       auto_sync_enabled: false,
       auto_pull_on_startup: true,
+      auto_push_on_auth: true,
+      auto_pull_on_resume: true,
       auto_push_interval_mins: default_auto_push_interval_mins(),
       auto_include_proxy: false,
       sync_passphrase: String::new(),
@@ -159,7 +191,7 @@ pub struct AppSettings {
   pub ui_zoom_percent: u16,
   #[serde(default)]
   pub auto_approve: bool,
-  #[serde(default = "default_true")]
+  #[serde(default)]
   pub isolate_same_proxy_keep_alive: bool,
   #[serde(default = "default_silent_sync_interval_mins")]
   pub silent_sync_interval_mins: u16,
@@ -192,7 +224,7 @@ impl Default for AppSettings {
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       auto_approve: false,
-      isolate_same_proxy_keep_alive: true,
+      isolate_same_proxy_keep_alive: false,
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
       enable_protocol_transport: true,
       reply_notification_enabled: true,
@@ -334,6 +366,8 @@ pub struct AccountRecord {
   pub quota_detail: Option<QuotaDetail>,
   #[serde(default)]
   pub auth_state: AuthState,
+  #[serde(default)]
+  pub auth_updated_at_ms: u64,
   #[serde(default)]
   pub cookie_expires_at_ms: Option<u64>,
   #[serde(default)]
@@ -963,6 +997,11 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+      let auth_updated_at_ms = item_obj
+        .get("authUpdatedAtMs")
+        .or_else(|| item_obj.get("auth_updated_at_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
 
       accounts.push(AccountRecord {
         provider_id,
@@ -980,6 +1019,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         quota_percent,
         quota_detail,
         auth_state,
+        auth_updated_at_ms,
         cookie_expires_at_ms,
         cookie_session_only,
         lightweight_chat,

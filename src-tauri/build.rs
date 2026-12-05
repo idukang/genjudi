@@ -69,6 +69,9 @@ const APP_COMMANDS: &[&str] = &[
   "delete_prompt_template",
   "delete_custom_provider",
   "update_webdav_auto_sync",
+  "update_cloud_sync_config",
+  "export_cloud_sync_config_qr",
+  "import_cloud_sync_config_uri",
   "select_group_chat",
   "create_group_chat",
   "update_group_chat",
@@ -106,6 +109,9 @@ const APP_COMMANDS: &[&str] = &[
   "test_webdav_sync",
   "push_webdav_sync",
   "pull_webdav_sync",
+  "test_cloud_sync",
+  "push_cloud_sync",
+  "pull_cloud_sync",
 ];
 
 fn main() {
