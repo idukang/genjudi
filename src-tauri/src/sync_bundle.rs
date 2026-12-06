@@ -1219,7 +1219,7 @@ pub fn normalize_cloudflare_slot_target(
 pub fn normalize_github_gist_filename(raw: Option<&str>) -> Result<String, String> {
   let name = normalize_cloud_filename(raw);
   if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
-    return Err("GitHub Gist 文件名只能为单级文件名（如 maam-sync.maam）".to_string());
+    return Err("GitHub Gist 文件名只能为单级文件名（如 genjudi-sync.genjudi）".to_string());
   }
   Ok(name)
 }
