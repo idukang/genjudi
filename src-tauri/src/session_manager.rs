@@ -4623,6 +4623,9 @@ struct PendingCueLoginState {
   last_browser_open: Option<(String, u64)>,
   #[cfg(desktop)]
   last_oauth_urls: HashMap<String, String>,
+  /// 最近一次已处理的回调 URL 与时间，用于事件通道 + 轮询双通道去重。
+  #[cfg_attr(not(any(desktop, target_os = "android")), allow(dead_code))]
+  last_handled_callback: Option<(String, u64)>,
 }
 
 #[derive(Default)]
@@ -6284,6 +6287,56 @@ impl SessionManager {
     raw_entry_url: &str,
     raw_extra_hosts: Option<Vec<String>>,
   ) -> Result<ManagerSnapshot, String> {
+    let (_, snap) = self
+      .add_custom_provider_record(app, raw_name, raw_entry_url, raw_extra_hosts)
+      .await?;
+    Ok(snap)
+  }
+
+  /// 一键添加「主流 AI 平台」预设：先建自定义服务，再直接建一个待登录账号。
+  pub async fn add_web_preset_provider(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_name: &str,
+    raw_entry_url: &str,
+    raw_extra_hosts: Option<Vec<String>>,
+    alias: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let (pid, _) = self
+      .add_custom_provider_record(app, raw_name, raw_entry_url, raw_extra_hosts)
+      .await?;
+    self
+      .add_account(
+        app,
+        pid.as_str(),
+        alias,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+      )
+      .await?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.notice = Some(format!(
+        "已添加「{}」账号：点开该账号完成一次网页登录即可使用",
+        raw_name.trim()
+      ));
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  async fn add_custom_provider_record(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_name: &str,
+    raw_entry_url: &str,
+    raw_extra_hosts: Option<Vec<String>>,
+  ) -> Result<(ProviderId, ManagerSnapshot), String> {
     let (name, entry_url, extra_hosts) =
       Self::normalize_custom_provider_input(raw_name, raw_entry_url, raw_extra_hosts)?;
     let short_id = &Uuid::new_v4().simple().to_string()[..12];
@@ -6311,7 +6364,7 @@ impl SessionManager {
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
-    Ok(snap)
+    Ok((pid, snap))
   }
 
   pub async fn update_custom_provider(
@@ -8600,17 +8653,41 @@ impl SessionManager {
 
   #[cfg(any(desktop, target_os = "android"))]
   async fn handle_cue_desktop_callback(self: &Arc<Self>, app: &AppHandle, callback_url: &str) {
+    let callback_url = callback_url.trim();
+    if callback_url.is_empty() {
+      return;
+    }
     #[cfg(desktop)]
     platform::focus_main_window(app);
 
-    let parsed_nonce = url::Url::parse(callback_url)
+    // Android：事件通道这条快路走到时，顺手把原生侧暂存的同一份回调清掉，
+    // 避免下一次前台恢复再被轮询重复处理。
+    #[cfg(target_os = "android")]
+    {
+      let _ = crate::platform::mobile::consume_pending_oauth_callback(app).await;
+    }
+
+    // Android 上同一个回调可能同时经事件通道与 pending 轮询到达，按 URL + 时间窗去重。
+    let now = now_ms();
+    {
+      let mut state = self.cue_login_state.lock().unwrap();
+      if let Some((prev, prev_ms)) = state.last_handled_callback.as_ref() {
+        if prev.as_str() == callback_url && now.saturating_sub(*prev_ms) < 120_000 {
+          return;
+        }
+      }
+      state.last_handled_callback = Some((callback_url.to_string(), now));
+    }
+
+    let parsed_nonce = crate::cue_callback::cue_callback_params(callback_url)
       .ok()
-      .and_then(|u| {
-        u.query_pairs()
-          .find(|(k, _)| k == "nonce")
-          .map(|(_, v)| v.trim().to_string())
-      })
-      .filter(|s| !s.is_empty());
+      .and_then(|params| {
+        params
+          .iter()
+          .rev()
+          .find(|(k, v)| k == "nonce" && !v.is_empty())
+          .map(|(_, v)| v.clone())
+      });
 
     let (target_uuid, waiter) = {
       let mut state = self.cue_login_state.lock().unwrap();
@@ -8653,12 +8730,25 @@ impl SessionManager {
     if let Err(ref err_msg) = res {
       let key = AccountKey {
         provider_id: ProviderId::cue(),
-        uuid: target_uuid,
+        uuid: target_uuid.clone(),
       };
       let snap = {
         let mut locked = self.inner.lock().await;
+        if locked.cue_browser_waiting_uuid.as_deref() == Some(target_uuid.as_str()) {
+          locked.cue_browser_waiting_uuid = None;
+        }
         locked.account_page_errors.insert(key, err_msg.clone());
-        locked.notice = Some(err_msg.clone());
+        locked.notice = Some(format!("Cue 登录回调失败：{err_msg}"));
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+    } else {
+      // 成功后确认一次前台提示，避免界面停在“等待浏览器授权”。
+      let snap = {
+        let mut locked = self.inner.lock().await;
+        if locked.cue_browser_waiting_uuid.as_deref() == Some(target_uuid.as_str()) {
+          locked.cue_browser_waiting_uuid = None;
+        }
         Self::snapshot_from_locked(&locked)
       };
       self.emit_snapshot(app, &snap);
@@ -8667,6 +8757,38 @@ impl SessionManager {
     if let Some(tx) = waiter {
       let _ = tx.send(res);
     }
+  }
+
+  /// 领取出 Android 侧暂存的 OAuth 回调并处理（事件通道丢单时的兜底路径）。
+  /// 返回是否真的处理了一个回调。
+  #[cfg(target_os = "android")]
+  pub async fn poll_mobile_pending_oauth_callback(self: &Arc<Self>, app: &AppHandle) -> bool {
+    let pending = match crate::platform::mobile::consume_pending_oauth_callback(app).await {
+      Ok(p) => p,
+      Err(_) => return false,
+    };
+    let Some(url) = pending.url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) else {
+      return false;
+    };
+    if let Some(payload) = crate::protocol_hark::parse_hark_callback_url(&url) {
+      let mgr = Arc::clone(self);
+      let app_handle = app.clone();
+      tauri::async_runtime::spawn(async move {
+        mgr.handle_hark_oauth_callback(&app_handle, payload).await;
+      });
+      return true;
+    }
+    if let Ok(parsed) = Url::parse(&url) {
+      if matches!(parsed.scheme(), "cue" | "cuedev") {
+        let mgr = Arc::clone(self);
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+          mgr.handle_cue_desktop_callback(&app_handle, &url).await;
+        });
+        return true;
+      }
+    }
+    false
   }
 
   #[cfg(desktop)]
@@ -9296,6 +9418,20 @@ impl SessionManager {
         let snap = Self::snapshot_from_locked(&locked);
         drop(locked);
         self.emit_snapshot(app, &snap);
+      }
+      // 回调可能经事件通道丢失（WebView 重启 / 进程切前台），同时开一个轮询兜底，
+      // 每秒向 Android 侧领取一次 pending 回调，直到领取到或超过等待窗口。
+      {
+        let mgr_poll = Arc::clone(self);
+        let app_poll = app.clone();
+        tauri::async_runtime::spawn(async move {
+          for _ in 0..660 {
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+            if mgr_poll.poll_mobile_pending_oauth_callback(&app_poll).await {
+              break;
+            }
+          }
+        });
       }
       if let Err(err) = platform::mobile::open_auth_tab(app, &auth_url).await {
         let mut state = self.cue_login_state.lock().unwrap();
@@ -16908,6 +17044,16 @@ impl SessionManager {
         locked.selected_provider_id = key.provider_id.clone();
         locked.notice = None;
         self.hide_foreground_slot(app, next_seq, &mut locked).await;
+        if key.provider_id.is_cue() && acc.auth_state != AuthState::Authenticated {
+          // 未登录的 Cue 账号不要先弹内置网页：网页里点 Google 登录会被系统策略弹到浏览器，
+          // 用户得连过两次人机验证。直接留在管理页，由前端弹「浏览器授权 / 粘贴 Token」面板。
+          locked.notice = Some(
+            "该 Cue 账号尚未登录：点「打开默认浏览器登录」完成一次授权，或粘贴 Token / Cookie".to_string(),
+          );
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          return Ok(snap);
+        }
         if Self::uses_native_direct_stage(&acc) {
           locked.active_slot = Some(ActiveSessionSlot {
             account_key: key.clone(),

@@ -1,4 +1,5 @@
 mod config_bundle;
+mod cue_callback;
 mod group_orchestration;
 mod group_transport;
 mod platform;
@@ -1844,6 +1845,46 @@ async fn add_custom_provider(
 }
 
 #[tauri::command]
+async fn add_web_preset_provider(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  name: String,
+  entry_url: String,
+  extra_hosts: Option<Vec<String>>,
+  alias: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以新增服务".to_string());
+  }
+  let account_alias = alias.unwrap_or_else(|| name.clone());
+  mgr
+    .add_web_preset_provider(&app, &name, &entry_url, extra_hosts, &account_alias)
+    .await
+}
+
+/// Android 端 OAuth 回调兜底轮询：前台恢复时向原生侧领取暂存的回调并处理。
+#[tauri::command]
+async fn poll_mobile_oauth_callback(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<bool, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以领取登录回调".to_string());
+  }
+  #[cfg(target_os = "android")]
+  {
+    return Ok(mgr.poll_mobile_pending_oauth_callback(&app).await);
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = (&app, &mgr);
+    Ok(false)
+  }
+}
+
+#[tauri::command]
 async fn update_custom_provider(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -2245,6 +2286,8 @@ pub fn run() {
       save_prompt_template,
       delete_prompt_template,
       add_custom_provider,
+      add_web_preset_provider,
+      poll_mobile_oauth_callback,
       delete_custom_provider,
       update_webdav_auto_sync,
       update_cloud_sync_config,

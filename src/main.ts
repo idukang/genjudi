@@ -7,6 +7,15 @@ import {
   type ApiPresetCategory,
   type ApiProviderPreset,
 } from "./api-presets";
+import {
+  ADDABLE_WEB_PRESETS,
+  WEB_AI_PRESETS,
+  WEB_PRESET_REGION_LABELS,
+  webPresetByName,
+  webPresetsByRegion,
+  type WebAiPreset,
+  type WebPresetRegion,
+} from "./web-presets";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -381,6 +390,12 @@ type ModalMode =
     }
   | { kind: "update" }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
+  | {
+      kind: "web-presets";
+      addingId?: string;
+      hintId?: string;
+      error?: string;
+    }
   | {
       kind: "prompt-templates";
       editingId: string | null;
@@ -2363,6 +2378,7 @@ function renderDesktopQuickMenu(state: ManagerSnapshot): string {
       </button>
       <div class="wx-plus-divider"></div>
       ${enabledProviders
+        .filter((p) => !p.isCustom)
         .map(
           (p) => `
         <button class="wx-plus-item" data-desktop-quick-add="${escapeHtml(p.id)}" type="button">
@@ -2372,6 +2388,10 @@ function renderDesktopQuickMenu(state: ManagerSnapshot): string {
       `
         )
         .join("")}
+      <button class="wx-plus-item" data-open-web-presets="1" type="button">
+        <span class="wx-plus-icon web-preset-globe">🌐</span>
+        <span>${tHtml("更多主流 AI 平台（{0} 家）", ADDABLE_WEB_PRESETS.length)}</span>
+      </button>
       <div class="wx-plus-divider"></div>
       <button class="wx-plus-item" data-desktop-quick-action="custom-provider" type="button">
         <span class="wx-plus-icon">${ICON_PLUS}</span>
@@ -2966,6 +2986,7 @@ function renderDesktopContactsTab(
       <button id="sort-quota-btn" class="wx-tool-chip" title="${tHtml("按剩余额度降序排列 {0}", escapeHtml(localizeProviderShortName(provider)))}" type="button">${ICON_SORT}<span>${tHtml("额度排序")}</span></button>
       <button id="sync-all-btn" class="wx-tool-chip" title="${tHtml("刷新全平台可用额度")}" type="button">${ICON_REFRESH}<span>${tHtml("刷额度")}</span></button>
       <button id="open-dashboard-btn" class="wx-tool-chip ${alertCount > 0 ? "has-alert" : ""}" title="${tHtml("额度与登录态总览看板")}" type="button"><span>${tHtml("总览")}</span>${alertCount > 0 ? `<span class="wx-tool-alert-dot">${alertCount > 99 ? "99+" : alertCount}</span>` : ""}</button>
+      <button class="wx-tool-chip" data-open-web-presets="1" title="${tHtml("一键添加主流网页版 AI 平台")}" type="button"><span class="web-preset-globe">🌐</span><span>${tHtml("更多平台")}</span></button>
       <button class="wx-tool-chip" data-desktop-quick-action="custom-provider" title="${tHtml("添加自定义隔离网页站点")}" type="button">${ICON_PLUS}<span>${tHtml("自定义站点")}</span></button>
     </div>
     <div class="wx-contacts-scroll-body">
@@ -3683,11 +3704,110 @@ function effectiveSwitchingKey(state: ManagerSnapshot): AccountKey | null {
   return state.switchingAccount ?? optimisticSwitching;
 }
 
+/** 预设平台的圆角徽标（纯内联 SVG，不依赖外链图片）。 */
+function renderWebPresetSvg(preset: WebAiPreset, extraClass = ""): string {
+  const text = escapeHtml(preset.mark);
+  const fontSize = Array.from(preset.mark).length > 1 ? 13 : 19;
+  return `<svg class="web-preset-svg ${extraClass}" viewBox="0 0 40 40" aria-hidden="true" focusable="false"><rect width="40" height="40" rx="11" fill="${escapeHtml(preset.iconBg)}"/><text x="20" y="21" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="${fontSize}" font-weight="700" fill="${escapeHtml(preset.iconFg)}">${text}</text></svg>`;
+}
+
+function renderWebPresetRow(
+  preset: WebAiPreset,
+  existingProviderId: string | undefined
+): string {
+  const isReserved = Boolean(preset.reserved);
+  const hintOpen = modal.kind === "web-presets" && modal.hintId === preset.id;
+  const adding = modal.kind === "web-presets" && modal.addingId === preset.id;
+  const domain = (() => {
+    if (!preset.entryUrl) return "";
+    try {
+      return new URL(preset.entryUrl).host;
+    } catch {
+      return preset.entryUrl;
+    }
+  })();
+  const note = getLanguage() === "en" ? preset.noteEn : preset.noteZh;
+  const actionLabel = isReserved
+    ? t("预留")
+    : existingProviderId
+      ? adding
+        ? t("正在创建…")
+        : t("新增账号")
+      : adding
+        ? t("正在添加…")
+        : t("添加");
+  const attr = isReserved
+    ? `data-web-preset-hint="${escapeHtml(preset.id)}"`
+    : existingProviderId
+      ? `data-web-preset-existing="${escapeHtml(existingProviderId)}"`
+      : `data-web-preset-add="${escapeHtml(preset.id)}"`;
+  return `
+    <button class="web-preset-row ${isReserved ? "reserved" : ""} ${hintOpen ? "hint-open" : ""}" ${attr} type="button" ${adding ? "disabled" : ""}>
+      ${renderWebPresetSvg(preset, "lg")}
+      <span class="web-preset-meta">
+        <span class="web-preset-name">${escapeHtml(preset.name)}${isReserved ? `<span class="web-preset-tag">${tHtml("预留占位")}</span>` : ""}</span>
+        <span class="web-preset-sub">${escapeHtml(domain ? `${domain} · ${note}` : note)}</span>
+      </span>
+      <span class="web-preset-action ${existingProviderId ? "existing" : ""}">${escapeHtml(actionLabel)}</span>
+    </button>
+    ${
+      isReserved && hintOpen
+        ? `<div class="web-preset-hint" role="status">${tHtml("Pickle 暂未开放外部网页 / API 入口，目前仅在 Pickle App 内使用。")}</div>`
+        : ""
+    }
+  `;
+}
+
+function renderWebPresetsModal(state: ManagerSnapshot): string {
+  const customProviders = state.providers.filter((p) => p.isCustom);
+  const existingByName = new Map<string, string>();
+  for (const prov of customProviders) {
+    const preset = webPresetByName(prov.name);
+    if (preset && !existingByName.has(preset.id)) {
+      existingByName.set(preset.id, prov.id);
+    }
+  }
+  const sections: WebPresetRegion[] = ["global", "china"];
+  const regionHtml = sections
+    .map((region) => {
+      const presets = webPresetsByRegion(region);
+      if (presets.length === 0) return "";
+      return `
+        <div class="web-preset-section">
+          <div class="web-preset-section-title">${escapeHtml(WEB_PRESET_REGION_LABELS[region][getLanguage() === "en" ? "en" : "zh"])}<span>${presets.length}</span></div>
+          ${presets.map((preset) => renderWebPresetRow(preset, existingByName.get(preset.id))).join("")}
+        </div>
+      `;
+    })
+    .join("");
+  const modalError = modal.kind === "web-presets" ? modal.error : undefined;
+  return `
+    <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+      <div class="modal-card modal-wide web-preset-modal">
+        <div class="modal-title">${tHtml("更多主流 AI 平台")}</div>
+        <div class="modal-desc">${tHtml("一键添加网页版 AI 账号：每家平台一个独立隔离容器，登录态互不串号，可直接用于单聊与多 AI 群聊。")}</div>
+        ${modalError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(modalError))}</div>` : ""}
+        <div class="web-preset-scroll">
+          ${regionHtml}
+        </div>
+        <div class="modal-footer" style="justify-content:space-between;">
+          <button class="btn" data-open-custom-provider-page="1" type="button">${tHtml("自定义网页 AI 站点")}</button>
+          <button id="modal-cancel-btn" class="btn primary" type="button">${tHtml("完成")}</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderProviderLogo(provider: ProviderInfo, extraClass = ""): string {
   const cfg = PROVIDER_LOGOS[provider.id];
   if (cfg) {
     const cls = `${extraClass} ${cfg.fullBleed ? "full-bleed" : ""} ${cfg.monoDark ? "mono-dark-logo" : ""}`.trim();
     return `<img src="${cfg.src}" alt="${escapeHtml(provider.shortName)}" class="${cls}" draggable="false" />`;
+  }
+  if (provider.isCustom) {
+    const preset = webPresetByName(provider.name);
+    if (preset) return renderWebPresetSvg(preset, extraClass);
   }
   const initial = Array.from(provider.shortName.trim())[0]?.toUpperCase() || "A";
   const color = provider.isCustom ? customProviderBadgeColor(provider.id) : "";
@@ -6119,6 +6239,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
+  if (modal.kind === "web-presets") {
+    return renderWebPresetsModal(state);
+  }
   if (modal.kind === "custom-provider") {
     const cModal = modal;
     const saving = Boolean(cModal.saving);
@@ -6983,11 +7106,13 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
     <div class="mobile-quick-menu" role="menu">
       <button class="mobile-quick-item" data-quick-action="create-group" type="button">${ICON_GROUP}<span>${tHtml("发起群聊")}</span></button>
       ${enabledProviders
+        .filter((p) => !p.isCustom)
         .map(
           (p) =>
             `<button class="mobile-quick-item" data-quick-add-provider="${escapeHtml(p.id)}" type="button">${renderProviderLogo(p, "mobile-quick-logo")}<span>${tHtml("新增 {0} 账号", escapeHtml(localizeProviderShortName(p)))}</span></button>`
         )
         .join("")}
+      <button class="mobile-quick-item" data-open-web-presets="1" type="button"><span class="web-preset-globe">🌐</span><span>${tHtml("更多主流 AI 平台（{0} 家）", ADDABLE_WEB_PRESETS.length)}</span></button>
       <button class="mobile-quick-item" data-quick-action="external" type="button">${ICON_USER_PLUS}<span>${tHtml("API / CLI 成员")}</span></button>
       <button class="mobile-quick-item" data-quick-action="sync" type="button">${ICON_SYNC}<span>${tHtml("多端加密同步")}</span></button>
     </div>
@@ -7476,6 +7601,14 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
     ${conflictsHtml}
     <div class="mobile-im-scroll">
       <div class="qq-group-list">
+        <button class="web-preset-entry-row" data-open-web-presets="1" type="button">
+          <span class="web-preset-globe lg">🌐</span>
+          <span class="web-preset-entry-text">
+            <span class="web-preset-entry-title">${tHtml("更多主流 AI 平台（{0} 家）", ADDABLE_WEB_PRESETS.length)}</span>
+            <span class="web-preset-entry-sub">${tHtml("Claude · Gemini · 元宝 · 千问 … 一键添加")}</span>
+          </span>
+          <span class="web-preset-entry-arrow">›</span>
+        </button>
         ${groupsHtml}
         ${providerSectionsHtml}
         ${extSectionHtml}
@@ -7634,6 +7767,16 @@ function usesNativeDirectStage(acc: AccountRecord | undefined): boolean {
     acc.providerId === "cue" ||
     ((acc.providerId === "hark" || acc.providerId === "muse") && Boolean(acc.lightweightChat))
   );
+}
+
+/**
+ * 手机端点开账号后要弹全屏直聊 / 授权面板的条件：
+ * 已连协议的老账号照旧；未登录的 Cue 后端不再开内置网页，直接弹授权面板。
+ */
+function shouldOpenMobileDirectStage(acc: AccountRecord | undefined): boolean {
+  if (!acc) return false;
+  if (usesNativeDirectStage(acc)) return true;
+  return acc.providerId === "cue" && acc.authState !== "authenticated";
 }
 
 type DirectShellConfig = {
@@ -8123,6 +8266,7 @@ function renderNativeDirectStageCard(
     state.platform === "ios" ||
     state.platform === "android";
   const isAuthed = acc.authState === "authenticated";
+  const stagePageError = isAuthed ? null : findAccountPageError(state, acc);
   const cookieInfo = formatCookieExpiry(acc);
   const boundPool = acc.proxyPoolId
     ? (state.proxyPools ?? []).find((p) => p.id === acc.proxyPoolId)
@@ -8527,6 +8671,7 @@ function renderNativeDirectStageCard(
         ${cookieInfo ? `<div class="cookie-detail-box ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.detailText)}</span></div>` : ""}
         ${effectiveProxy ? `<div class="modal-hint">${tHtml("协议代理：")}<code>${escapeHtml(effectiveProxy)}</code></div>` : ""}
       </div>
+      ${stagePageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(stagePageError))}</div>` : ""}
       ${cueStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
       ${primaryActions}
       ${pasteSection}
@@ -10619,7 +10764,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const refreshed = snapshot?.accounts.find(
         (a) => a.providerId === targetPid && a.uuid === uuid
       );
-      if (usesNativeDirectStage(refreshed)) {
+      if (shouldOpenMobileDirectStage(refreshed)) {
         await setModal({ kind: "cue-auth", providerId: targetPid, uuid });
       }
     }
@@ -10681,6 +10826,86 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       mobileQuickMenuOpen = false;
       if (!targetPid) return;
       await openAddModalForProvider(targetPid);
+    });
+  });
+
+  const addWebPreset = async (presetId: string) => {
+    const preset = WEB_AI_PRESETS.find((p) => p.id === presetId);
+    if (!preset || preset.reserved || modal.kind !== "web-presets" || modal.addingId) return;
+    const currentModal = modal;
+    currentModal.addingId = preset.id;
+    currentModal.error = undefined;
+    render();
+    try {
+      const nextSnap = await invoke<ManagerSnapshot>("add_web_preset_provider", {
+        name: preset.name,
+        entryUrl: preset.entryUrl,
+        extraHosts: preset.hosts,
+        alias: preset.name,
+      });
+      snapshot = nextSnap;
+      syncViewModeFromSnapshot(snapshot);
+    } catch (err) {
+      if (modal === currentModal) {
+        currentModal.error = String(err);
+      }
+    } finally {
+      if (modal === currentModal) {
+        currentModal.addingId = undefined;
+        render();
+      }
+    }
+  };
+
+  document.querySelectorAll<HTMLElement>("[data-open-web-presets]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      desktopQuickMenuOpen = false;
+      mobileQuickMenuOpen = false;
+      await setModal({ kind: "web-presets" });
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-open-custom-provider-page]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      await setModal({
+        kind: "custom-provider",
+        nameDraft: "",
+        entryUrlDraft: "",
+        extraHostsDraft: "",
+        editingProviderId: null,
+        saving: false,
+      });
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-web-preset-add]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const presetId = btn.dataset.webPresetAdd;
+      if (!presetId) return;
+      await addWebPreset(presetId);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-web-preset-existing]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      const providerId = btn.dataset.webPresetExisting as ProviderId | undefined;
+      if (!providerId) return;
+      await setModal({ kind: "none" });
+      await openAddModalForProvider(providerId);
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-web-preset-hint]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (modal.kind !== "web-presets") return;
+      const presetId = btn.dataset.webPresetHint ?? "";
+      modal.hintId = modal.hintId === presetId ? undefined : presetId;
+      rerenderPreservingScroll();
     });
   });
 
@@ -11901,7 +12126,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const refreshed = snapshot?.accounts.find(
           (a) => a.providerId === pid && a.uuid === uuid
         );
-        if (usesNativeDirectStage(refreshed)) {
+        if (shouldOpenMobileDirectStage(refreshed)) {
           await setModal({ kind: "cue-auth", providerId: pid as ProviderId, uuid });
         }
       }
@@ -16868,7 +17093,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const ok = await callCommand("switch_account", { providerId: pid, uuid });
       if (ok && isMobilePlatform(state.platform)) {
         const refreshed = snapshot?.accounts.find((a) => a.providerId === pid && a.uuid === uuid);
-        if (usesNativeDirectStage(refreshed)) {
+        if (shouldOpenMobileDirectStage(refreshed)) {
           await setModal({ kind: "cue-auth", providerId: pid, uuid });
         }
       }
@@ -16917,7 +17142,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (isMobilePlatform(state.platform)) {
         const refreshed = snapshot?.accounts.find((a) => a.providerId === pid && a.uuid === uuid);
         const ext = (snapshot?.externalAgents ?? []).find((e) => e.id === uuid);
-        if (usesNativeDirectStage(refreshed) || ext) {
+        if (shouldOpenMobileDirectStage(refreshed) || ext) {
           await setModal({ kind: "cue-auth", providerId: pid, uuid });
         }
       }
@@ -17032,7 +17257,7 @@ async function bootstrap(): Promise<void> {
           (a) => a.providerId === pid && a.uuid === target.accountUuid
         );
         const ext = (snapshot.externalAgents ?? []).find((e) => e.id === target.accountUuid);
-        if (usesNativeDirectStage(refreshed) || ext) {
+        if (shouldOpenMobileDirectStage(refreshed) || ext) {
           await setModal({ kind: "cue-auth", providerId: pid, uuid: target.accountUuid });
         }
       }
@@ -17258,6 +17483,33 @@ async function bootstrap(): Promise<void> {
   snapshot = await invoke<ManagerSnapshot>("get_manager_state");
   document.documentElement.dataset.platform = snapshot.platform;
   syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
+
+  // Android：Cue / Hark 等浏览器授权回到 App 时，事件通道可能随 WebView 重启丢单，
+  // 前台恢复 / 冷启动时主动向原生侧领取一次暂存的回调。
+  const pollMobileOauthCallback = async () => {
+    if (!snapshot || !isMobilePlatform(snapshot.platform)) return;
+    try {
+      const handled = await invoke<boolean>("poll_mobile_oauth_callback");
+      if (!handled) return;
+      const nextSnap = await invoke<ManagerSnapshot>("get_manager_state");
+      snapshot = nextSnap;
+      syncViewModeFromSnapshot(snapshot);
+      render();
+    } catch {
+      // 桌面端没有该命令或插件未就绪时静默忽略。
+    }
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void pollMobileOauthCallback();
+  });
+  window.addEventListener("focus", () => {
+    void pollMobileOauthCallback();
+  });
+  if (isMobilePlatform(snapshot.platform)) {
+    window.setTimeout(() => {
+      void pollMobileOauthCallback();
+    }, 900);
+  }
   applyTheme();
   await syncNativeLanguage();
   syncViewModeFromSnapshot(snapshot);

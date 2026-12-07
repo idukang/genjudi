@@ -98,6 +98,8 @@ const APP_COMMANDS: &[&str] = &[
   "export_config_bundle",
   "import_config_bundle",
   "add_custom_provider",
+  "add_web_preset_provider",
+  "poll_mobile_oauth_callback",
   "update_custom_provider",
   "remove_custom_provider",
   "check_for_updates",

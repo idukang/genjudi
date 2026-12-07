@@ -86,37 +86,8 @@ pub fn extract_cue_token(cookie_header: &str) -> Option<String> {
     .or_else(|| extract_cookie_value(cookie_header, "session_id"))
 }
 
-pub fn extract_cue_callback_token(callback_url: &str, expected_nonce: Option<&str>) -> Result<String, String> {
-  let parsed = url::Url::parse(callback_url.trim())
-    .map_err(|_| "Cue 回调地址格式无效".to_string())?;
-  if !matches!(parsed.scheme(), "cue" | "cuedev") {
-    return Err("Cue 回调协议不匹配".to_string());
-  }
-  if let Some(err) = parsed
-    .query_pairs()
-    .find(|(k, _)| k == "error")
-    .map(|(_, v)| v.trim().to_string())
-    .filter(|s| !s.is_empty())
-  {
-    return Err(format!("Cue 登录未完成: {err}"));
-  }
-  if let Some(expected) = expected_nonce.filter(|s| !s.is_empty()) {
-    let actual = parsed
-      .query_pairs()
-      .find(|(k, _)| k == "nonce")
-      .map(|(_, v)| v.trim().to_string())
-      .unwrap_or_default();
-    if actual != expected {
-      return Err("Cue 登录回调 nonce 校验失败".to_string());
-    }
-  }
-  parsed
-    .query_pairs()
-    .find(|(k, _)| k == "token" || k == "login_code")
-    .map(|(_, v)| decode_cookie_value(v.trim()))
-    .filter(|s| !s.is_empty())
-    .ok_or_else(|| "Cue 登录回调缺少 token".to_string())
-}
+/// 兼容查询串 / URL 片段 / 多种参数名的 Cue 回调解析，实现在 `cue_callback` 纯逻辑模块里。
+pub use crate::cue_callback::extract_cue_callback_token;
 
 pub fn extract_cue_token_from_input(raw: &str) -> Option<String> {
   let trimmed = raw.trim();

@@ -336,6 +336,7 @@ pub fn build_custom_provider_spec(rec: &crate::storage::CustomProviderRecord) ->
     }
   }
   for oauth_host in [
+    "accounts.google.com",
     "appleid.apple.com",
     "idmsa.apple.com",
     "login.microsoftonline.com",

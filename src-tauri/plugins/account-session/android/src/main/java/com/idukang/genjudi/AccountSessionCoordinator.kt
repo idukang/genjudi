@@ -40,8 +40,9 @@ object AccountSessionCoordinator {
         synchronized(lock) {
             pluginInitialized = true
             eventChannel = channel
+            // 只补发一次提示，但不清空 pending：Rust 侧消费成功前，回调整体一直保留，
+            // 这样即使 WebView 正在重启、Channel.send 被丢弃，也不会丢单。
             queuedUrl = pendingOAuthCallbackUrl
-            pendingOAuthCallbackUrl = null
         }
         if (!queuedUrl.isNullOrEmpty()) {
             channel.send(
@@ -51,6 +52,13 @@ object AccountSessionCoordinator {
                 },
             )
         }
+    }
+
+    /** 取出并清空待处理回调；Rust 侧（轮询或事件）处理到它后才会调用。 */
+    fun consumePendingOAuthCallback(): String? = synchronized(lock) {
+        val url = pendingOAuthCallbackUrl
+        pendingOAuthCallbackUrl = null
+        url?.takeIf { it.isNotBlank() }
     }
 
     fun attachActivity(activity: AccountWebActivity) {
@@ -265,13 +273,11 @@ object AccountSessionCoordinator {
     fun emitOAuthCallback(url: String) {
         if (url.isBlank()) return
         val ch = synchronized(lock) {
-            val existing = eventChannel
-            if (existing == null) {
-                pendingOAuthCallbackUrl = url
-            }
-            existing
-        } ?: return
-        ch.send(
+            pendingOAuthCallbackUrl = url
+            eventChannel
+        }
+        // 先落盘到内存 pending，再尽力走事件通道；两条路都可能送达，由 Rust 侧去重。
+        ch?.send(
             JSObject().apply {
                 put("kind", "oauthCallback")
                 put("url", url)

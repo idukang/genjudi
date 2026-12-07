@@ -177,6 +177,27 @@ pub async fn set_ui_language(app: &AppHandle, english: bool) -> Result<(), Strin
 }
 
 #[cfg(mobile)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobilePendingOAuthCallback {
+  #[serde(default)]
+  pub url: Option<String>,
+}
+
+/// 领取出 Android 侧暂存的 OAuth 回调（领取即清空），用于事件通道丢单时兜底。
+#[cfg(mobile)]
+pub async fn consume_pending_oauth_callback(
+  app: &AppHandle,
+) -> Result<MobilePendingOAuthCallback, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async("consumePendingOAuthCallback", serde_json::json!({}))
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(mobile)]
 pub async fn check_capabilities(app: &AppHandle) -> Result<MobileCapabilitiesResponse, String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
   bridge

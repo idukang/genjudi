@@ -11303,3 +11303,185 @@ body.wx-col-resizing * {
   .orch-modal-card { width: 96vw; }
   .orch-panel-title { max-width: 140px; }
 }
+
+/* ---------- 「更多主流 AI 平台」预设目录 ---------- */
+
+.web-preset-globe {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+}
+.web-preset-globe.lg {
+  font-size: 20px;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--card-hover);
+}
+
+.web-preset-svg {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  border-radius: 6px;
+  display: block;
+}
+.web-preset-svg.lg {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+}
+
+.web-preset-modal {
+  max-width: 560px;
+}
+.web-preset-scroll {
+  max-height: min(58vh, 520px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin: 10px 0 4px;
+  padding-right: 2px;
+}
+.web-preset-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.web-preset-section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-sub);
+  letter-spacing: 0.02em;
+  padding: 0 2px;
+}
+.web-preset-section-title span {
+  font-weight: 500;
+  opacity: 0.7;
+}
+.web-preset-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--list-bg);
+  color: var(--text-main);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.web-preset-row:hover,
+.web-preset-row:active {
+  background: var(--card-hover);
+}
+.web-preset-row.reserved {
+  border-style: dashed;
+  opacity: 0.92;
+}
+.web-preset-row.hint-open {
+  border-color: var(--accent, #2563eb);
+}
+.web-preset-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.web-preset-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.web-preset-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--card-hover);
+  color: var(--text-sub);
+}
+.web-preset-sub {
+  font-size: 11.5px;
+  color: var(--text-sub);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.web-preset-action {
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--accent, #2563eb);
+  color: #fff;
+}
+.web-preset-action.existing {
+  background: var(--card-hover);
+  color: var(--text-main);
+}
+.web-preset-row.reserved .web-preset-action {
+  background: var(--card-hover);
+  color: var(--text-sub);
+}
+.web-preset-hint {
+  margin: -2px 2px 2px;
+  padding: 7px 10px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-sub);
+  background: var(--card-hover);
+  border-radius: 9px;
+}
+
+.web-preset-entry-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--list-bg);
+  color: var(--text-main);
+  text-align: left;
+  cursor: pointer;
+}
+.web-preset-entry-row:active {
+  background: var(--card-hover);
+}
+.web-preset-entry-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.web-preset-entry-title {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.web-preset-entry-sub {
+  font-size: 11.5px;
+  color: var(--text-sub);
+}
+.web-preset-entry-arrow {
+  flex: none;
+  font-size: 18px;
+  color: var(--text-sub);
+}

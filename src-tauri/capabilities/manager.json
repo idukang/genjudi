@@ -107,6 +107,8 @@
     "allow-export-config-bundle",
     "allow-import-config-bundle",
     "allow-add-custom-provider",
+    "allow-add-web-preset-provider",
+    "allow-poll-mobile-oauth-callback",
     "allow-update-custom-provider",
     "allow-remove-custom-provider",
     "allow-check-for-updates",

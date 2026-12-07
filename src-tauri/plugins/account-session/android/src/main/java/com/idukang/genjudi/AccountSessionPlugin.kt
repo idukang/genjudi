@@ -201,6 +201,17 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun consumePendingOAuthCallback(invoke: Invoke) {
+        // 供 Rust 在 WebView 恢复前台 / 冷启动时主动领取：事件通道丢单时由这里兜底。
+        val pendingUrl = AccountSessionCoordinator.consumePendingOAuthCallback()
+        val ret = JSObject()
+        if (!pendingUrl.isNullOrEmpty()) {
+            ret.put("url", pendingUrl)
+        }
+        invoke.resolve(ret)
+    }
+
+    @Command
     fun checkCapabilities(invoke: Invoke) {
         activity.runOnUiThread {
             try {

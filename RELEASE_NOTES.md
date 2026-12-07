@@ -1,49 +1,44 @@
-# 昆仑 v0.6.0 发布说明
+# 昆仑 v0.6.1 发布说明
 
 发布日期：2026-12-07
 
-本版本聚焦「让 AI 替人动手时不出事」：新增 **风险审批闸门**、**接力预算与防重发保护**，并把外部 API 成员升级为 **主流 / 免费服务商一键预设目录**。项目源自 **Apache-2.0** 许可的开源项目 [`ldjx7/multi-agent-account-manager`](https://github.com/ldjx7/multi-agent-account-manager)，版权归原作者 **ldjx7** 所有；本仓库继续在 Apache-2.0 下分发并保留 `LICENSE` 与来源说明，特此致谢。
+本版本修掉安卓端 **Cue 浏览器授权回调丢失** 的老毛病，并把「新增账号」升级为覆盖 **15 家主流网页版 AI** 的一键目录（另留 Pickle 占位）。项目源自 **Apache-2.0** 许可的开源项目 [`ldjx7/multi-agent-account-manager`](https://github.com/ldjx7/multi-agent-account-manager)，版权归原作者 **ldjx7** 所有；本仓库继续在 Apache-2.0 下分发并保留 `LICENSE` 与来源说明，特此致谢。
 
-## 新增能力
+## 1. 安卓 Cue 登录回调不再丢单
 
-### 1. 风险审批闸门（Sentinel）
+问题现场：浏览器里过了人机验证、用 Google 登录成功，跳回「昆仑」后账号却仍是「待登录」，界面连错误提示都没有。
 
-- **四级风险判定**：`SAFE` < `OUTBOUND`（对外发送）< `DESTRUCTIVE`（删除 / 注销）< `MONEY`（资金操作），中英双语词表覆盖 支付 / 付款 / 转账 / 下单 / 充值 / 订阅 / 注销 / 删除 / 清空 / 退出登录 / 卸载 / 发送 / 发布 / 提交 / 邀请 等高频高危动作；英文按词边界匹配，避免误伤普通文本。
-- **逐次确认**：`MONEY` 与 `DESTRUCTIVE` 永远不能「始终允许 / 本会话记住」，界面隐藏记忆类选项，后端也会拒绝伪造的记忆决策；`OUTBOUND` 允许用户在明确开启自动授权时按次放行。
-- **超时默认拒绝**：授权请求 15 分钟未处理即按拒绝处理，提示「未对账户做任何更改」，不会再被迟到的点击放行。
-- **自动授权收紧**：原先的破坏性词表判断改为统一走风险闸门，资金 / 删除类一律不自动点击；网页授权卡片会显示风险徽标与命中词。
+- **回调先落内存再发事件**：`AccountSessionCoordinator` 收到 `cue://` / `cuedev://` / `hark-desktop://` 回调后先写入 `pendingOAuthCallbackUrl`，再尽力走事件通道；不再因为「通道看起来在」就丢掉回调。
+- **原生侧可主动领取**：新增 `consumePendingOAuthCallback`（Android 插件命令）与 `poll_mobile_oauth_callback`（Tauri 命令，ACL 已放行）。App 回到前台、冷启动、以及发起 Cue 浏览器授权的 11 分钟等待窗口内，每秒都会领取一次回调。
+- **双通道去重**：事件通道与轮询可能同时送达同一个回调，Rust 侧按「URL + 120 秒」去重，不会重复写登录态。
+- **失败必有原因**：token 解析或校验失败时，`notice` 与账号页错误都会写入并推送，既弹顶部提示，也直接显示在 Cue 授权面板里；同时清掉「等待浏览器授权」状态。
+- **回调解析更宽容**：`cue://login-success?token=`、`#token=`、`#/callback?access_token=` 都能识别，参数名支持 `token` / `login_code` / `cue_session_id` / `session_id` / `access_token`，百分号还原保留 `+`，并照旧校验 `nonce`。
+- **少过一次人机验证**：手机端点开 **未登录** 的 Cue 账号时，不再先开内置网页（在里面点 Google 登录必然被系统策略弹到浏览器），直接留在管理页弹出「打开默认浏览器登录 / 粘贴 Token」面板；一次授权即可完成。
 
-### 2. 接力预算与防重发保护
+## 2. 更多主流 AI 平台（15 家，一键添加）
 
-- **单轮预算**：每场协同记录执行次数（默认 30 次）与累计输入字符（默认 40 万字），超限自动停下并说明消耗，避免「重试 / 继续」无限循环。
-- **卡死检测**：同一步骤连续 3 次出现相同失败时停止自动重试，状态里写明「连续 N 次相同失败」，不再空转。
-- **敏感动作防重发**：本轮已成功执行的 `OUTBOUND / DESTRUCTIVE / MONEY` 步骤会按「成员 + 岗位 + 指令」指纹记录；再次重试 / 继续时不会静默重发，而是先停下等用户确认。
-- **协同界面**：步骤旁显示风险徽标（对外发送 / 删除·注销 / 资金操作）与「预算 3/30」；被闸门拦下时顶部给出原因条，可直接「确认执行」或「跳过本步」。
+「+」菜单新增「🌐 更多主流 AI 平台（15 家）」，按 **国际主流 / 国内主流** 分组，点一下即建好「独立网页容器 + 待登录账号」，可用于单聊与多 AI 群聊，登录态互不串号：
 
-### 3. 主流 / 免费 AI 服务商一键预设
+- **国际主流（8）**：Claude、Gemini、Grok、Perplexity、Poe、Microsoft Copilot、HuggingChat、Wabi
+- **国内主流（7）**：DeepSeek、Kimi、通义千问 Qwen、腾讯元宝、智谱清言、文心一言、MiniMax 海螺
+- **自定义网页 AI 站点**：目录底部仍可进入自定义表单，接入任意 HTTPS 网页版
+- **Pickle（预留占位）**：显示「预留占位 · 暂未开放外部入口」，点击只给一行说明，不会生成无法登录的账号
 
-新增 10 个按官方公开文档整理的预设，添加 API 成员时按「免费额度 / 本机离线 / 主流付费」分组一键填入：
+每家预设都带官方入口、官网、登录跳转域名（Google / 微软 / 微信 / QQ / 百度 / 阿里等）、品牌色徽标与中英说明；已添加的平台再次进入目录会变成「新增账号」，可直接添第二个号。桌面「通讯录」工具栏与手机「联系人」页也各有一个入口。
 
-- 免费额度：Gemini（Google AI Studio）、Groq、OpenRouter（`openrouter/free`）、硅基流动、智谱 GLM（GLM-4-Flash）
-- 本机离线：Ollama（`http://127.0.0.1:11434/v1`）、LM Studio（`http://127.0.0.1:1234/v1`）
-- 主流付费：DeepSeek、OpenAI、Anthropic Claude（OpenAI 兼容层）
+### 接入方式与边界
 
-所有预设只指向官方地址与密钥页，不含返利 / UTM / 邀请参数；本地服务只允许 `127.0.0.1` 回环地址。模型名均可在表单里直接改。
+- 复用既有「自定义隔离网页站点」机制：每个账号一个独立 WebView Profile，可单独绑代理、单独导入 Cookie，群聊里按账号引用。
+- 未新增 ProviderId 枚举，不改变存储、同步包与更新源格式；旧数据可直接读取。
+- 安卓端 Google 账号登录仍会被系统策略交给浏览器（Google 拒绝内嵌 WebView 登录），预设说明里已写明：优先用邮箱 / 手机号登录，或登录后导入 Cookie。
 
 ## 兼容与安全
 
-- 保留 `#21` Cookie / SSRF 修复与 HTTPS-only 网络策略；未引入 Android 全局明文 HTTP 配置。
-- 未新增 Tauri 命令：确认 / 跳过复用已有 `group_orchestration_action`，ACL 仍是 118 条命令四处一致。
-- 新增字段全部带 serde 默认值（风险级别、确认状态、预算、敏感动作记录、授权时间戳），旧数据、旧同步包可直接读取。
-- 审批超时与拒绝只影响本次动作，不会改动账号登录态或其他数据。
+- Tauri 命令从 118 条增至 **120 条**，`lib.rs` / `build.rs` / `capabilities/manager.json` / 前端调用四处一致。
+- Android `versionName=0.6.1`、`versionCode=6010`（显式写入 `bundle.android.versionCode`），包名 `com.idukang.genjudi` 不变，可用同证书覆盖升级。
+- 未改动 `.github/workflows/release.yml`；未引入任何明文 HTTP 放行、遥测或第三方中转。
+- 预设外链只指向官方域名，无返利 / UTM / 邀请参数（`tests/web-presets.test.mjs` 与 `validateWebPresetCatalog` 双重校验）。
 
 ## 许可与致谢
 
-- 风险分级审批、接力预算/防重发与 providers 目录的设计思路参考 [nano-muse/nanoMuse](https://github.com/nano-muse/nanoMuse)（commit `1fe8390`，`v1.0.10`）。该项目为 GPL-3.0-or-later，与本项目 Apache-2.0 不兼容，**未复制任何代码**，仅按自身业务 clean-room 重新实现。
-- 继续感谢上游 `ldjx7/multi-agent-account-manager` 与 `Aenvo/MuseLink` 的开源分享。
-
-## 升级说明
-
-- 覆盖安装即可保留账号、群聊与登录态。
-- 旧协同记录会按默认「无风险 / 未消耗预算」显示；新建协同后开始记录预算与敏感动作。
-- 移动端协同仍只支持 API 成员参与编排。
+继续遵循 Apache-2.0，保留上游 `LICENSE`、来源说明与致谢；本版本未新增第三方依赖。
