@@ -220,9 +220,112 @@ export interface GroupMemberRole {
   member: AccountKey;
   role: string;
   cueAgentUid?: string | null;
+  /** 公司构架式岗位（如「产品经理」）。 */
+  title?: string;
+  /** 岗位职责，会注入给对应 AI。 */
+  duty?: string;
+  layer?: GroupOrgLayer;
 }
 
-export type GroupWorkflowMode = "parallel" | "review" | "a2a_relay";
+export type GroupWorkflowMode =
+  | "parallel"
+  | "review"
+  | "a2a_relay"
+  | "pipeline"
+  | "cross_review";
+
+/** 公司构架层级：执行层 → 审核/质检层 → 决策汇总层。 */
+export type GroupOrgLayer = "exec" | "review" | "lead";
+
+export type GroupOrchestrationKind = "pipeline" | "cross_review";
+
+export type GroupOrchestrationRunStatus =
+  | "running"
+  | "paused"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export type GroupOrchestrationStepStatus =
+  | "pending"
+  | "running"
+  | "waiting"
+  | "done"
+  | "failed"
+  | "skipped";
+
+export interface GroupRolePreset {
+  id: string;
+  title: string;
+  duty: string;
+  layer: GroupOrgLayer;
+}
+
+export interface GroupOrgTemplateStep {
+  label: string;
+  roleTitle: string;
+  roleDuty: string;
+  layer: GroupOrgLayer;
+  instruction: string;
+  member?: AccountKey | null;
+}
+
+export interface GroupOrgTemplate {
+  id: string;
+  name: string;
+  description: string;
+  kind: GroupOrchestrationKind;
+  steps: GroupOrgTemplateStep[];
+  createdAtMs?: number;
+}
+
+export interface GroupOrchestrationStep {
+  id: string;
+  label: string;
+  roleTitle: string;
+  roleDuty: string;
+  layer: GroupOrgLayer;
+  member: AccountKey;
+  instruction: string;
+  messageId: string;
+  status: GroupOrchestrationStepStatus;
+  output: string;
+  error?: string | null;
+  startedAtMs?: number | null;
+  durationMs?: number | null;
+}
+
+export interface GroupOrchestrationRun {
+  id: string;
+  kind: GroupOrchestrationKind;
+  title: string;
+  prompt: string;
+  status: GroupOrchestrationRunStatus;
+  steps: GroupOrchestrationStep[];
+  judgeStepId?: string | null;
+  conclusion: string;
+  userMsgId: string;
+  templateName?: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface GroupOrchestrationStepDraft {
+  label: string;
+  roleTitle: string;
+  roleDuty: string;
+  layer: GroupOrgLayer;
+  member: AccountKey;
+  instruction: string;
+}
+
+export interface GroupOrchestrationRequest {
+  kind: GroupOrchestrationKind;
+  title: string;
+  prompt: string;
+  steps: GroupOrchestrationStepDraft[];
+  templateName?: string | null;
+}
 
 export interface GroupThreadBinding {
   member: AccountKey;
@@ -316,6 +419,9 @@ export interface GroupChatMessage {
   autoRoutedChannel?: string | null;
   media?: GroupMediaAttachment[];
   pendingApproval?: DirectApprovalRequest | null;
+  startedAtMs?: number | null;
+  durationMs?: number | null;
+  adopted?: boolean;
 }
 
 export interface GroupChatRecord {
@@ -330,6 +436,7 @@ export interface GroupChatRecord {
   workflowMode?: GroupWorkflowMode;
   maxRelayHops?: number;
   threadBindings?: GroupThreadBinding[];
+  orchestration?: GroupOrchestrationRun | null;
 }
 
 export interface CueDirectChatRecord {
@@ -378,6 +485,8 @@ export interface ManagerSnapshot {
   protocolCaptureEnabled?: boolean;
   customProviders?: CustomProviderRecord[];
   promptTemplates?: PromptTemplate[];
+  rolePresets?: GroupRolePreset[];
+  orgTemplates?: GroupOrgTemplate[];
 }
 
 export interface UpdateCheckResult {

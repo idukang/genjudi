@@ -1,4 +1,5 @@
 mod config_bundle;
+mod group_orchestration;
 mod group_transport;
 mod platform;
 mod protocol_client;
@@ -22,8 +23,8 @@ use session_manager::{
 };
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
-  AccountKey, ExternalAgentKind, GroupMemberRole, GroupSharedSkill, GroupWorkflowMode,
-  SubscriptionNode,
+  AccountKey, ExternalAgentKind, GroupMemberRole, GroupOrgTemplate, GroupOrchestrationRequest,
+  GroupRolePreset, GroupSharedSkill, GroupWorkflowMode, SubscriptionNode,
 };
 use sync_bundle::{
   CloudSyncConfigQrResult, CloudSyncPushResult, CloudSyncRequestConfig, CloudSyncTestResult,
@@ -1558,6 +1559,76 @@ async fn sync_group_message_reply(
 }
 
 #[tauri::command]
+async fn save_group_role_presets(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  presets: Vec<GroupRolePreset>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以保存岗位预设".to_string());
+  }
+  mgr.save_group_role_presets(presets).await
+}
+
+#[tauri::command]
+async fn save_group_org_templates(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  templates: Vec<GroupOrgTemplate>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以保存组织模板".to_string());
+  }
+  mgr.save_group_org_templates(templates).await
+}
+
+#[tauri::command]
+async fn adopt_group_message(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  msg_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以采纳群聊回复".to_string());
+  }
+  mgr.adopt_group_message(group_id, msg_id).await
+}
+
+#[tauri::command]
+async fn start_group_orchestration(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  request: GroupOrchestrationRequest,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以发起多 AI 协同".to_string());
+  }
+  mgr.start_group_orchestration(&app, group_id, request).await
+}
+
+#[tauri::command]
+async fn group_orchestration_action(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  run_id: String,
+  action: String,
+  step_id: Option<String>,
+  output: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以操作多 AI 协同".to_string());
+  }
+  mgr
+    .group_orchestration_action(&app, group_id, run_id, action, step_id, output)
+    .await
+}
+
+#[tauri::command]
 async fn clear_group_messages(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
@@ -2184,6 +2255,11 @@ pub fn run() {
       delete_group_chat,
       send_group_message,
       retry_group_message,
+      adopt_group_message,
+      start_group_orchestration,
+      group_orchestration_action,
+      save_group_role_presets,
+      save_group_org_templates,
       sync_group_message_reply,
       clear_group_messages,
       start_group_new_topic,

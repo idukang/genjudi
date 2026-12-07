@@ -289,6 +289,7 @@ pub fn apply_bundle(
             .map(|hops| hops.clamp(1, 3))
             .unwrap_or(DEFAULT_RELAY_HOPS),
           thread_bindings: Vec::new(),
+          orchestration: None,
         });
         summary.groups_added += 1;
       }
@@ -346,6 +347,9 @@ mod tests {
         workdir: None,
         created_at_ms: now_ms(),
       }],
+      prompt_templates: Vec::new(),
+      role_presets: Vec::new(),
+      org_templates: Vec::new(),
       settings: AppSettings::default(),
     }
   }
@@ -375,6 +379,7 @@ mod tests {
         stage_label: None,
         hop_depth: 0,
         auto_routed_channel: None,
+        ..Default::default()
       }],
       shared_context: "共享背景".to_string(),
       shared_skills: vec![GroupSharedSkill {
@@ -388,6 +393,7 @@ mod tests {
       workflow_mode: Default::default(),
       max_relay_hops: 2,
       thread_bindings: Vec::new(),
+      orchestration: None,
     });
     source.custom_providers.push(CustomProviderRecord {
       id: ProviderId::parse("custom-demo").expect("provider id"),

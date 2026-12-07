@@ -10621,3 +10621,602 @@ body.wx-col-resizing * {
 .mini-link-btn.danger {
   color: var(--danger, #dc2626);
 }
+
+/* ================= v0.5.2 多 AI 协同编排 & 公司构架 ================= */
+
+.orch-panel {
+  margin: 10px 14px 6px;
+  border: 1px solid var(--border);
+  background: var(--wx-card-bg, #fff);
+  border-radius: 12px;
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+
+.orch-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--wx-header-bg, #f8fafc);
+  flex-wrap: wrap;
+}
+
+.orch-panel-toggle {
+  border: none;
+  background: transparent;
+  color: var(--text-sub);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0 2px;
+}
+
+.orch-panel-kind {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--primary);
+  background: var(--primary-soft);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.orch-panel-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text-main);
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.orch-run-progress {
+  font-size: 11px;
+  color: var(--text-sub);
+  font-variant-numeric: tabular-nums;
+}
+
+.orch-panel-spacer {
+  flex: 1 1 auto;
+}
+
+.orch-run-status {
+  font-size: 11px;
+  border-radius: 999px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+}
+.orch-run-status.running { color: var(--primary); background: var(--primary-soft); }
+.orch-run-status.paused { color: var(--warn-text, #92400e); background: var(--warn-bg, #fef3c7); border-color: var(--warn-border, #fde68a); }
+.orch-run-status.done { color: var(--online, #059669); background: rgba(16, 185, 129, 0.12); }
+.orch-run-status.failed { color: var(--danger); background: var(--danger-soft); }
+.orch-run-status.cancelled { color: var(--text-sub); background: var(--card-hover); }
+
+.orch-panel-body {
+  padding: 8px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.orch-panel-prompt {
+  font-size: 12px;
+  color: var(--text-sub);
+  background: var(--stage-bg);
+  border-radius: 8px;
+  padding: 6px 8px;
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}
+.orch-panel-prompt-label {
+  font-weight: 700;
+  color: var(--text-main);
+  flex: 0 0 auto;
+}
+
+.orch-panel-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.orch-chart {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.orch-chart-layer {
+  border-radius: 10px;
+  padding: 6px 8px;
+  border: 1px dashed var(--border-strong);
+  background: var(--stage-bg);
+}
+.orch-chart-layer.layer-exec { border-left: 3px solid var(--primary); }
+.orch-chart-layer.layer-review { border-left: 3px solid #f59e0b; }
+.orch-chart-layer.layer-lead { border-left: 3px solid #8b5cf6; }
+
+.orch-chart-layer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.orch-chart-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.orch-chart-nodes,
+.orch-run-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.orch-chart-node {
+  display: flex;
+  flex-direction: column;
+  min-width: 96px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--wx-card-bg, #fff);
+  border: 1px solid var(--border);
+}
+.orch-chart-role {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--text-main);
+}
+.orch-chart-member {
+  font-size: 11px;
+  color: var(--text-sub);
+}
+
+.orch-layer-pill {
+  font-size: 10px;
+  border-radius: 999px;
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  color: var(--text-sub);
+  background: var(--card-hover);
+  white-space: nowrap;
+}
+.orch-layer-pill.layer-exec { color: var(--primary); border-color: var(--card-active-border); background: var(--primary-soft); }
+.orch-layer-pill.layer-review { color: #b45309; border-color: #fcd34d; background: #fef3c7; }
+.orch-layer-pill.layer-lead { color: #6d28d9; border-color: #ddd6fe; background: #f3e8ff; }
+
+.orch-run-step {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--wx-card-bg, #fff);
+  padding: 5px 7px;
+  min-width: 230px;
+  max-width: 100%;
+  flex: 1 1 260px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.orch-run-step.status-running { border-color: var(--card-active-border); box-shadow: 0 0 0 2px var(--primary-soft); }
+.orch-run-step.status-done { border-color: rgba(16, 185, 129, 0.35); }
+.orch-run-step.status-failed { border-color: rgba(239, 68, 68, 0.4); background: var(--danger-soft); }
+
+.orch-run-step-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.orch-step-index {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--card-hover);
+  color: var(--text-sub);
+  flex: 0 0 auto;
+}
+.orch-step-index.done { background: rgba(16, 185, 129, 0.15); color: #059669; }
+.orch-step-index.running { background: var(--primary-soft); color: var(--primary); }
+.orch-step-index.failed { background: var(--danger-soft); color: var(--danger); }
+
+.orch-run-step-label {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-main);
+}
+.orch-run-step-role {
+  font-size: 11px;
+  color: var(--text-sub);
+  border-left: 1px solid var(--border-strong);
+  padding-left: 6px;
+}
+.orch-run-step-member {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.orch-run-step-duration {
+  font-size: 10px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.orch-run-step-ops {
+  margin-left: auto;
+  display: flex;
+  gap: 4px;
+}
+
+.orch-step-status {
+  font-size: 10px;
+  border-radius: 999px;
+  padding: 1px 6px;
+  background: var(--card-hover);
+  color: var(--text-sub);
+}
+.orch-step-status.running { background: var(--primary-soft); color: var(--primary); }
+.orch-step-status.done { background: rgba(16, 185, 129, 0.14); color: #059669; }
+.orch-step-status.failed { background: var(--danger-soft); color: var(--danger); }
+
+.orch-run-step-error {
+  font-size: 11px;
+  color: var(--danger);
+  word-break: break-word;
+}
+
+.orch-step-editor {
+  border-top: 1px dashed var(--border-strong);
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-basis: 100%;
+}
+.orch-step-editor-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.orch-step-editor-text {
+  width: 100%;
+  min-height: 110px;
+  font-size: 12px;
+}
+.orch-step-editor-ops {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.orch-conclusion {
+  border-radius: 10px;
+  border: 1px solid var(--card-active-border);
+  background: var(--primary-soft);
+  padding: 8px 10px;
+}
+.orch-conclusion-head {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--primary);
+  margin-bottom: 4px;
+}
+.orch-conclusion-body {
+  font-size: 13px;
+  color: var(--text-main);
+  max-height: 260px;
+  overflow: auto;
+}
+
+.compare-panel {
+  margin: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--wx-card-bg, #fff);
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+.compare-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--wx-header-bg, #f8fafc);
+}
+.compare-panel-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-main);
+  white-space: nowrap;
+}
+.compare-panel-hint,
+.compare-panel-prompt {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+}
+.compare-panel-head .mini-btn { margin-left: auto; }
+
+.compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 8px;
+  padding: 8px;
+  max-height: 340px;
+  overflow: auto;
+}
+.compare-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--stage-bg);
+}
+.compare-card.adopted {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+  background: var(--wx-card-bg, #fff);
+}
+.compare-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.compare-card-who {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.compare-card-name {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-main);
+}
+.compare-card-sub {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+.compare-adopted-badge {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--primary);
+  background: var(--primary-soft);
+  border-radius: 999px;
+  padding: 1px 7px;
+  white-space: nowrap;
+}
+.compare-status-badge {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--text-sub);
+  background: var(--card-hover);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+.compare-card-body {
+  font-size: 12px;
+  color: var(--text-main);
+  max-height: 180px;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--wx-card-bg, #fff);
+  padding: 6px;
+  border: 1px solid var(--border);
+}
+.compare-card-empty { color: var(--text-muted); }
+.compare-card-ops {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.group-adopted-pill {
+  font-size: 10px;
+  color: var(--primary);
+  background: var(--primary-soft);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+.group-duration-pill {
+  font-size: 10px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.orch-modal-card {
+  width: min(920px, 94vw);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+}
+.orch-modal-card > .modal-footer { margin-top: auto; }
+
+.orch-mode-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 8px 0;
+}
+.orch-mode-card {
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--stage-bg);
+  padding: 8px 10px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.orch-mode-card.active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  box-shadow: 0 0 0 1px var(--primary);
+}
+.orch-mode-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-main);
+}
+.orch-mode-desc {
+  font-size: 11px;
+  color: var(--text-sub);
+  line-height: 1.45;
+}
+
+.orch-template-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 6px 0 10px;
+}
+.orch-template-label {
+  font-size: 11px;
+  color: var(--text-sub);
+  font-weight: 650;
+}
+.orch-template-chip {
+  font-size: 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 3px 10px;
+  background: var(--wx-card-bg, #fff);
+  color: var(--text-sub);
+  cursor: pointer;
+}
+.orch-template-chip.active {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.orch-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-sub);
+  min-width: 0;
+}
+.orch-field.full { width: 100%; margin-top: 6px; }
+.orch-field > span { font-weight: 600; }
+.orch-field .modal-input,
+.orch-field .modal-textarea { width: 100%; }
+
+.orch-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  max-height: 46vh;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.orch-step-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px;
+  background: var(--stage-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.orch-step-card.judge {
+  border-color: #ddd6fe;
+  background: #faf5ff;
+}
+
+.orch-step-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.orch-step-kind {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-main);
+}
+.orch-step-ops {
+  margin-left: auto;
+  display: flex;
+  gap: 4px;
+}
+
+.orch-step-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 6px;
+}
+
+.orch-add-step {
+  align-self: flex-start;
+  margin-top: 6px;
+}
+
+.orch-preset-box {
+  margin-top: 12px;
+  border-top: 1px dashed var(--border-strong);
+  padding-top: 8px;
+}
+.orch-preset-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-main);
+  margin-bottom: 6px;
+}
+.orch-preset-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.orch-preset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: var(--text-main);
+  background: var(--wx-card-bg, #fff);
+}
+.orch-preset-form {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.orch-preset-form .modal-input { flex: 1 1 120px; }
+
+.orch-role-fields {
+  display: grid;
+  grid-template-columns: 1.1fr 1.1fr 0.8fr;
+  gap: 6px;
+  width: 100%;
+}
+.orch-role-duty { grid-column: 1 / -1; }
+.orch-role-row { align-items: flex-start; }
+
+.orch-launch-chip { white-space: nowrap; }
+
+@media (max-width: 720px) {
+  .orch-mode-row { grid-template-columns: 1fr; }
+  .orch-role-fields { grid-template-columns: 1fr 1fr; }
+  .orch-run-step { flex-basis: 100%; }
+  .compare-grid { grid-template-columns: 1fr; }
+  .orch-modal-card { width: 96vw; }
+  .orch-panel-title { max-width: 140px; }
+}

@@ -31,6 +31,16 @@ import type {
   GroupChatMessage,
   GroupChatRecord,
   GroupMemberRole,
+  GroupOrgLayer,
+  GroupOrgTemplate,
+  GroupOrchestrationKind,
+  GroupOrchestrationRequest,
+  GroupOrchestrationRun,
+  GroupOrchestrationRunStatus,
+  GroupOrchestrationStep,
+  GroupOrchestrationStepDraft,
+  GroupOrchestrationStepStatus,
+  GroupRolePreset,
   GroupSharedSkill,
   GroupWorkflowMode,
   ImportSyncBundleResponse,
@@ -232,6 +242,22 @@ type ModalMode =
       adaptersSnap?: SiteAdaptersSnapshot | null;
       adaptersJsonDraft: string;
       adaptersLoaded?: boolean;
+      error?: string;
+      saving?: boolean;
+    }
+  | {
+      kind: "group-orchestration";
+      groupId: string;
+      tab: "flow" | "roles";
+      mode: GroupOrchestrationKind;
+      titleDraft: string;
+      promptDraft: string;
+      steps: Array<GroupOrchestrationStepDraft & { key: string }>;
+      templateId: string;
+      rolesDraft: GroupMemberRole[];
+      presetTitleDraft: string;
+      presetDutyDraft: string;
+      presetLayerDraft: GroupOrgLayer;
       error?: string;
       saving?: boolean;
     }
@@ -666,6 +692,200 @@ const GROUP_SKILL_PRESETS: Array<Omit<GroupSharedSkill, "id" | "enabled">> = [
     content: "若共享上下文或前序成员发言存在矛盾、假设漏洞或遗漏，请先指出修正，再给出补充判断。",
   },
 ];
+
+const GROUP_ORG_LAYERS: Array<{ id: GroupOrgLayer; label: string; hint: string }> = [
+  { id: "exec", label: "执行层", hint: "拆解、执行与产出" },
+  { id: "review", label: "审核层", hint: "质检、风控与挑错" },
+  { id: "lead", label: "决策层", hint: "汇总意见、拍板定稿" },
+];
+
+function orgLayerLabel(layer: GroupOrgLayer | undefined): string {
+  if (layer === "review") return t("审核层");
+  if (layer === "lead") return t("决策层");
+  return t("执行层");
+}
+
+/** 内置公司岗位（与后端默认预设一致，用于离线展示）。 */
+const BUILTIN_ROLE_PRESETS: GroupRolePreset[] = [
+  {
+    id: "ceo",
+    title: "CEO / 决策汇总",
+    duty: "汇总各方意见，权衡取舍，给出最终决策与落地结论。",
+    layer: "lead",
+  },
+  {
+    id: "product",
+    title: "产品经理 / 需求拆解",
+    duty: "把目标拆解为清晰的需求、范围、优先级与验收标准。",
+    layer: "exec",
+  },
+  {
+    id: "architect",
+    title: "技术架构 / 研发实现",
+    duty: "给出技术方案、实现步骤、依赖与风险点，保证可落地。",
+    layer: "exec",
+  },
+  {
+    id: "growth",
+    title: "运营内容 / 文案策划",
+    duty: "负责内容策略、表达方式、传播与用户触达角度。",
+    layer: "exec",
+  },
+  {
+    id: "qa",
+    title: "风控质检 / 审校挑刺",
+    duty: "逐条挑错：事实、逻辑、合规、边界与遗漏，并给出修正建议。",
+    layer: "review",
+  },
+  {
+    id: "finance",
+    title: "财务 / 成本评估",
+    duty: "评估成本、投入产出、资源占用与可持续性。",
+    layer: "review",
+  },
+];
+
+function builtinOrgTemplates(): GroupOrgTemplate[] {
+  return [
+    {
+      id: "builtin-review-meeting",
+      name: "立项评审会",
+      description: "产品拆解 → 技术评估 → 成本/风控把关 → 决策拍板",
+      kind: "pipeline",
+      steps: [
+        {
+          label: "需求拆解",
+          roleTitle: "产品经理 / 需求拆解",
+          roleDuty: BUILTIN_ROLE_PRESETS[1].duty,
+          layer: "exec",
+          instruction: "把任务拆解为需求清单、优先级与验收标准，明确不做什么。",
+        },
+        {
+          label: "技术评估",
+          roleTitle: "技术架构 / 研发实现",
+          roleDuty: BUILTIN_ROLE_PRESETS[2].duty,
+          layer: "exec",
+          instruction: "基于上一步需求，给出技术方案、实现步骤、依赖与主要风险。",
+        },
+        {
+          label: "成本与风控把关",
+          roleTitle: "风控质检 / 审校挑刺",
+          roleDuty: BUILTIN_ROLE_PRESETS[4].duty,
+          layer: "review",
+          instruction: "站在成本与风险角度逐项把关：花费、合规、边界与遗漏，给出修正要求。",
+        },
+        {
+          label: "决策拍板",
+          roleTitle: "CEO / 决策汇总",
+          roleDuty: BUILTIN_ROLE_PRESETS[0].duty,
+          layer: "lead",
+          instruction: "综合以上意见，给出最终决策、关键取舍理由与下一步行动项。",
+        },
+      ],
+    },
+    {
+      id: "builtin-content-flow",
+      name: "内容/产品全流程",
+      description: "策划 → 执行 → 质检 → 终审",
+      kind: "pipeline",
+      steps: [
+        {
+          label: "策划",
+          roleTitle: "运营内容 / 文案策划",
+          roleDuty: BUILTIN_ROLE_PRESETS[3].duty,
+          layer: "exec",
+          instruction: "给出内容/产品策略：目标受众、核心卖点、结构与表达方向。",
+        },
+        {
+          label: "执行",
+          roleTitle: "产品经理 / 需求拆解",
+          roleDuty: BUILTIN_ROLE_PRESETS[1].duty,
+          layer: "exec",
+          instruction: "依据策划产出可交付的完整成果（文案正文/产品方案），不要留空。",
+        },
+        {
+          label: "质检",
+          roleTitle: "风控质检 / 审校挑刺",
+          roleDuty: BUILTIN_ROLE_PRESETS[4].duty,
+          layer: "review",
+          instruction: "逐条指出事实错误、表达问题、合规风险与改进点，并给出修正版本。",
+        },
+        {
+          label: "终审",
+          roleTitle: "CEO / 决策汇总",
+          roleDuty: BUILTIN_ROLE_PRESETS[0].duty,
+          layer: "lead",
+          instruction: "整合质检意见，输出可直接发布的最终版本。",
+        },
+      ],
+    },
+    {
+      id: "builtin-three-step",
+      name: "拆解分析 → 创作改写 → 审校优化",
+      description: "通用三步接力：先拆解，再创作，最后审校定稿",
+      kind: "pipeline",
+      steps: [
+        {
+          label: "拆解分析",
+          roleTitle: "产品经理 / 需求拆解",
+          roleDuty: BUILTIN_ROLE_PRESETS[1].duty,
+          layer: "exec",
+          instruction: "拆解任务目标、约束与关键要点，给出清晰的执行要点清单。",
+        },
+        {
+          label: "创作改写",
+          roleTitle: "运营内容 / 文案策划",
+          roleDuty: BUILTIN_ROLE_PRESETS[3].duty,
+          layer: "exec",
+          instruction: "按要点清单完成完整创作，输出可直接使用的成果。",
+        },
+        {
+          label: "审校优化",
+          roleTitle: "风控质检 / 审校挑刺",
+          roleDuty: BUILTIN_ROLE_PRESETS[4].duty,
+          layer: "review",
+          instruction: "审校上一稿，指出问题并给出最终优化后的完整版本。",
+        },
+      ],
+    },
+    {
+      id: "builtin-roundtable",
+      name: "圆桌互评汇总",
+      description: "多角色独立作答 → 裁判 AI 交叉核对并给出结论",
+      kind: "cross_review",
+      steps: [
+        {
+          label: "产品视角",
+          roleTitle: "产品经理 / 需求拆解",
+          roleDuty: BUILTIN_ROLE_PRESETS[1].duty,
+          layer: "exec",
+          instruction: "从用户需求与产品价值角度给出你的方案。",
+        },
+        {
+          label: "技术视角",
+          roleTitle: "技术架构 / 研发实现",
+          roleDuty: BUILTIN_ROLE_PRESETS[2].duty,
+          layer: "exec",
+          instruction: "从技术实现与可行性角度给出你的方案。",
+        },
+        {
+          label: "风控视角",
+          roleTitle: "风控质检 / 审校挑刺",
+          roleDuty: BUILTIN_ROLE_PRESETS[4].duty,
+          layer: "review",
+          instruction: "从风险、合规与成本角度给出你的判断与限制条件。",
+        },
+        {
+          label: "交叉核对与定稿",
+          roleTitle: "CEO / 决策汇总",
+          roleDuty: BUILTIN_ROLE_PRESETS[0].duty,
+          layer: "lead",
+          instruction: "交叉核对以上答案，指出分歧，整合成最终结论与行动项。",
+        },
+      ],
+    },
+  ];
+}
 
 const EXTERNAL_AGENT_PRESETS: Array<{
   label: string;
@@ -1510,6 +1730,18 @@ function modalOverlayClass(): string {
 const groupDrafts: Record<string, string> = {};
 const groupTargets: Record<string, AccountKey[]> = {};
 const groupAutoChannels: Record<string, string[]> = {};
+/** 并行对比面板开关（按群聊 id）。 */
+const compareViewGroups = new Set<string>();
+/** 协同进度面板折叠状态（按群聊 id）。 */
+const orchestrationPanelCollapsed: Record<string, boolean> = {};
+/** 单步骤输出改写器（按群聊 id 暂存）。 */
+let orchestrationStepEditor: {
+  groupId: string;
+  runId: string;
+  stepId: string;
+  text: string;
+  busy?: boolean;
+} | null = null;
 let newTopicConfirmGroupId: string | null = null;
 type ChatScrollState = {
   scrollTop: number;
@@ -4201,7 +4433,11 @@ async function callCommand(
       (cmd === "import_account_cookies" && modal.kind === "rename") ||
       ((cmd === "create_group_chat" || cmd === "update_group_chat") && modal.kind === "group") ||
       ((cmd === "update_group_knowledge" || cmd === "reset_group_thread_binding") &&
-        modal.kind === "group-knowledge") ||
+        (modal.kind === "group-knowledge" || modal.kind === "group-orchestration")) ||
+      ((cmd === "start_group_orchestration" ||
+        cmd === "save_group_role_presets" ||
+        cmd === "save_group_org_templates") &&
+        modal.kind === "group-orchestration") ||
       ((cmd === "upsert_external_agent" || cmd === "delete_external_agent") &&
         modal.kind === "external-agents") ||
       ((cmd === "add_custom_provider" ||
@@ -4365,9 +4601,359 @@ function formatGroupPickerHint(
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
 
+function orchestrationMemberPool(state: ManagerSnapshot, group: GroupChatRecord): AccountKey[] {
+  const available = group.members.filter((m) => !resolveMemberMeta(state, m).loggedOut);
+  return available.length > 0 ? available : group.members;
+}
+
+function applyOrgTemplateToSteps(
+  state: ManagerSnapshot,
+  group: GroupChatRecord,
+  template: GroupOrgTemplate
+): Array<GroupOrchestrationStepDraft & { key: string }> {
+  const pool = orchestrationMemberPool(state, group);
+  const used: AccountKey[] = [];
+  const pickMember = (roleTitle: string, idx: number): AccountKey => {
+    const roleMatch = pool.find(
+      (m) => memberEffectiveRole(group, m) && memberEffectiveRole(group, m) === roleTitle
+    );
+    if (roleMatch && !used.some((u) => sameAccountKey(u, roleMatch))) {
+      used.push(roleMatch);
+      return roleMatch;
+    }
+    const next = pool.find((m) => !used.some((u) => sameAccountKey(u, m))) ?? pool[idx % pool.length];
+    used.push(next);
+    return next;
+  };
+  return template.steps.map((step, idx) => ({
+    key: `draft-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+    label: step.label,
+    roleTitle: step.roleTitle,
+    roleDuty: step.roleDuty,
+    layer: step.layer,
+    member: pickMember(step.roleTitle, idx),
+    instruction: step.instruction,
+  }));
+}
+
+function defaultOrchestrationSteps(
+  state: ManagerSnapshot,
+  group: GroupChatRecord,
+  mode: GroupOrchestrationKind
+): Array<GroupOrchestrationStepDraft & { key: string }> {
+  const template = builtinOrgTemplates().find((t) => t.kind === mode);
+  if (template) return applyOrgTemplateToSteps(state, group, template);
+  const pool = orchestrationMemberPool(state, group);
+  return pool.slice(0, Math.max(2, Math.min(3, pool.length))).map((member, idx, arr) => ({
+    key: `draft-${Date.now()}-${idx}`,
+    label: idx === arr.length - 1 ? "汇总定稿" : `步骤 ${idx + 1}`,
+    roleTitle: idx === arr.length - 1 ? "CEO / 决策汇总" : "产品经理 / 需求拆解",
+    roleDuty: idx === arr.length - 1 ? BUILTIN_ROLE_PRESETS[0].duty : BUILTIN_ROLE_PRESETS[1].duty,
+    layer: idx === arr.length - 1 ? "lead" : "exec",
+    member,
+    instruction: idx === arr.length - 1 ? "综合以上产出，给出最终结论与下一步行动。" : "完成本步工作并输出可接续的完整成果。",
+  }));
+}
+
+async function openGroupOrchestrationModal(
+  state: ManagerSnapshot,
+  group: GroupChatRecord,
+  options: { mode?: GroupOrchestrationKind; prompt?: string; tab?: "flow" | "roles"; templateId?: string } = {}
+): Promise<void> {
+  const currentMode = group.workflowMode ?? "parallel";
+  const mode: GroupOrchestrationKind =
+    options.mode ??
+    (currentMode === "cross_review" || currentMode === "review" ? "cross_review" : "pipeline");
+  const templates = [...builtinOrgTemplates(), ...(state.orgTemplates ?? [])];
+  const template =
+    templates.find((t) => t.id === (options.templateId ?? "")) ??
+    templates.find((t) => t.kind === mode);
+  const steps = template
+    ? applyOrgTemplateToSteps(state, group, template)
+    : defaultOrchestrationSteps(state, group, mode);
+  const rolesDraft = group.members.map((member) => {
+    const existing = memberRoleRecord(group, member);
+    return {
+      member,
+      role: existing?.role ?? "",
+      cueAgentUid: existing?.cueAgentUid ?? null,
+      title: existing?.title ?? "",
+      duty: existing?.duty ?? "",
+      layer: existing?.layer ?? "exec",
+    };
+  });
+  await setModal({
+    kind: "group-orchestration",
+    groupId: group.id,
+    tab: options.tab ?? "flow",
+    mode,
+    titleDraft: "",
+    promptDraft: options.prompt ?? groupDrafts[group.id] ?? "",
+    steps,
+    templateId: template?.id ?? "",
+    rolesDraft,
+    presetTitleDraft: "",
+    presetDutyDraft: "",
+    presetLayerDraft: "exec",
+  });
+}
+
+function renderGroupOrchestrationModal(state: ManagerSnapshot): string {
+  const m = modal;
+  if (m.kind !== "group-orchestration") return "";
+  const group = state.groupChats.find((g) => g.id === m.groupId);
+  if (!group) return "";
+  const saving = Boolean(m.saving);
+  const presets = rolePresetCatalog(state);
+  const pool = orchestrationMemberPool(state, group);
+  const templates = [...builtinOrgTemplates(), ...(state.orgTemplates ?? [])];
+  const stepLabelFor = (idx: number, total: number) => {
+    if (m.mode === "cross_review") {
+      return idx === total - 1 ? t("裁判 AI · 交叉核对与汇总") : t("独立作答 {0}", idx + 1);
+    }
+    return t("步骤 {0}", idx + 1);
+  };
+
+  const memberOptions = (selected: AccountKey) =>
+    pool
+      .map((key) => {
+        const meta = resolveMemberMeta(state, key);
+        const selectedAttr = sameAccountKey(key, selected) ? "selected" : "";
+        return `<option value="${escapeHtml(key.providerId)}|${escapeHtml(key.uuid)}" ${selectedAttr}>${escapeHtml(meta.alias)} · ${escapeHtml(meta.providerShort)}</option>`;
+      })
+      .join("");
+
+  const presetOptions = (current: string) =>
+    [
+      `<option value="" ${current ? "" : "selected"}>${tHtml("自定义岗位")}</option>`,
+      ...presets.map((p) => {
+        const selected = current && (p.title === current || t(p.title) === current) ? "selected" : "";
+        return `<option value="${escapeHtml(p.title)}" ${selected}>${escapeHtml(t(p.title))}</option>`;
+      }),
+    ].join("");
+
+  const stepsHtml = m.steps
+    .map((step, idx) => {
+      const roleLabel = stepLabelFor(idx, m.steps.length);
+      const isJudge = m.mode === "cross_review" && idx === m.steps.length - 1;
+      return `
+        <div class="orch-step-card ${isJudge ? "judge" : ""}" data-orch-step-key="${escapeHtml(step.key)}">
+          <div class="orch-step-head">
+            <span class="orch-step-index">${idx + 1}</span>
+            <span class="orch-step-kind">${escapeHtml(roleLabel)}</span>
+            <span class="orch-layer-pill layer-${step.layer}">${escapeHtml(orgLayerLabel(step.layer))}</span>
+            <div class="orch-step-ops">
+              <button class="mini-btn" data-orch-move="up" data-orch-step-key="${escapeHtml(step.key)}" type="button" ${idx === 0 || saving ? "disabled" : ""}>↑</button>
+              <button class="mini-btn" data-orch-move="down" data-orch-step-key="${escapeHtml(step.key)}" type="button" ${idx === m.steps.length - 1 || saving ? "disabled" : ""}>↓</button>
+              <button class="mini-btn danger-text" data-orch-remove="1" data-orch-step-key="${escapeHtml(step.key)}" type="button" ${m.steps.length <= 2 || saving ? "disabled" : ""}>×</button>
+            </div>
+          </div>
+          <div class="orch-step-grid">
+            <label class="orch-field">
+              <span>${tHtml("步骤名称")}</span>
+              <input class="modal-input" maxlength="40" data-orch-field="label" data-orch-step-key="${escapeHtml(step.key)}" value="${escapeHtml(step.label)}" ${saving ? "disabled" : ""} />
+            </label>
+            <label class="orch-field">
+              <span>${tHtml("公司岗位")}</span>
+              <select class="modal-input modal-select" data-orch-preset="1" data-orch-step-key="${escapeHtml(step.key)}" ${saving ? "disabled" : ""}>${presetOptions(step.roleTitle)}</select>
+            </label>
+            <label class="orch-field">
+              <span>${tHtml("岗位名称")}</span>
+              <input class="modal-input" maxlength="40" data-orch-field="roleTitle" data-orch-step-key="${escapeHtml(step.key)}" value="${escapeHtml(step.roleTitle)}" ${saving ? "disabled" : ""} />
+            </label>
+            <label class="orch-field">
+              <span>${tHtml("执行 AI")}</span>
+              <select class="modal-input modal-select" data-orch-member="1" data-orch-step-key="${escapeHtml(step.key)}" ${saving ? "disabled" : ""}>${memberOptions(step.member)}</select>
+            </label>
+            <label class="orch-field">
+              <span>${tHtml("层级")}</span>
+              <select class="modal-input modal-select" data-orch-layer="1" data-orch-step-key="${escapeHtml(step.key)}" ${saving ? "disabled" : ""}>
+                ${GROUP_ORG_LAYERS.map(
+                  (l) =>
+                    `<option value="${l.id}" ${step.layer === l.id ? "selected" : ""}>${escapeHtml(t(l.label))}</option>`
+                ).join("")}
+              </select>
+            </label>
+          </div>
+          <label class="orch-field full">
+            <span>${tHtml("岗位职责（会注入给该 AI）")}</span>
+            <textarea class="modal-textarea" rows="2" maxlength="600" data-orch-field="roleDuty" data-orch-step-key="${escapeHtml(step.key)}" ${saving ? "disabled" : ""}>${escapeHtml(step.roleDuty)}</textarea>
+          </label>
+          <label class="orch-field full">
+            <span>${tHtml("本步指令")}</span>
+            <textarea class="modal-textarea" rows="2" maxlength="1000" data-orch-field="instruction" data-orch-step-key="${escapeHtml(step.key)}" ${saving ? "disabled" : ""}>${escapeHtml(step.instruction)}</textarea>
+          </label>
+        </div>
+      `;
+    })
+    .join("");
+
+  const orgChartHtml = GROUP_ORG_LAYERS.map((layer) => {
+    const rows = m.steps.filter((s) => s.layer === layer.id);
+    if (rows.length === 0) return "";
+    return `
+      <div class="orch-chart-layer layer-${layer.id}">
+        <div class="orch-chart-layer-head"><span class="orch-layer-pill layer-${layer.id}">${escapeHtml(t(layer.label))}</span><span class="orch-chart-hint">${escapeHtml(t(layer.hint))}</span></div>
+        <div class="orch-chart-nodes">
+          ${rows
+            .map((s) => {
+              const meta = resolveMemberMeta(state, s.member);
+              return `<div class="orch-chart-node"><span class="orch-chart-role">${escapeHtml(localizeRoleTitle(s.roleTitle) || t("未命名岗位"))}</span><span class="orch-chart-member">${escapeHtml(meta.alias)}</span></div>`;
+            })
+            .join("")}
+        </div>
+      </div>
+    `;
+  })
+    .join("");
+
+  const rolesRowsHtml = m.rolesDraft
+    .map((role) => {
+      const meta = resolveMemberMeta(state, role.member);
+      const title = role.title ?? "";
+      const duty = role.duty ?? "";
+      const layer = role.layer ?? "exec";
+      return `
+        <div class="role-row orch-role-row">
+          <div class="role-member-meta">
+            ${renderMemberAvatarNode(state, meta.acc, meta.alias, "mini", meta.ext?.kind)}
+            <span class="role-member-name">${escapeHtml(meta.alias)}</span>
+            <span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>
+          </div>
+          <div class="orch-role-fields">
+            <select class="modal-input modal-select" data-orch-role-preset="1" data-orch-role-provider="${escapeHtml(role.member.providerId)}" data-orch-role-uuid="${escapeHtml(role.member.uuid)}" ${saving ? "disabled" : ""}>${presetOptions(title)}</select>
+            <input class="modal-input" maxlength="40" placeholder="${tHtml("岗位名称（如：产品经理）")}" data-orch-role-title="1" data-orch-role-provider="${escapeHtml(role.member.providerId)}" data-orch-role-uuid="${escapeHtml(role.member.uuid)}" value="${escapeHtml(title)}" ${saving ? "disabled" : ""} />
+            <select class="modal-input modal-select" data-orch-role-layer="1" data-orch-role-provider="${escapeHtml(role.member.providerId)}" data-orch-role-uuid="${escapeHtml(role.member.uuid)}" ${saving ? "disabled" : ""}>
+              ${GROUP_ORG_LAYERS.map(
+                (l) => `<option value="${l.id}" ${layer === l.id ? "selected" : ""}>${escapeHtml(t(l.label))}</option>`
+              ).join("")}
+            </select>
+            <input class="modal-input orch-role-duty" maxlength="600" placeholder="${tHtml("岗位职责（会注入给该 AI）")}" data-orch-role-duty="1" data-orch-role-provider="${escapeHtml(role.member.providerId)}" data-orch-role-uuid="${escapeHtml(role.member.uuid)}" value="${escapeHtml(duty)}" ${saving ? "disabled" : ""} />
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const presetsHtml = presets
+    .map(
+      (p) => `
+        <span class="orch-preset-chip">
+          <span class="orch-layer-pill layer-${p.layer}">${escapeHtml(orgLayerLabel(p.layer))}</span>
+          <span>${escapeHtml(t(p.title))}</span>
+          <button class="mini-btn danger-text" data-orch-delete-preset="${escapeHtml(p.id)}" type="button" title="${tHtml("删除岗位预设")}" ${saving ? "disabled" : ""}>×</button>
+        </span>
+      `
+    )
+    .join("");
+
+  const savedTemplatesHtml = (state.orgTemplates ?? [])
+    .map(
+      (tpl) => `
+        <span class="orch-preset-chip">
+          <span>${escapeHtml(tpl.name)}</span>
+          <button class="mini-btn danger-text" data-orch-delete-template="${escapeHtml(tpl.id)}" type="button" title="${tHtml("删除模板")}" ${saving ? "disabled" : ""}>×</button>
+        </span>
+      `
+    )
+    .join("");
+
+  const tabsHtml = `
+    <div class="knowledge-tabs">
+      <button class="knowledge-tab ${m.tab === "flow" ? "active" : ""}" data-orch-tab="flow" type="button" ${saving ? "disabled" : ""}>${tHtml("协同流程")}</button>
+      <button class="knowledge-tab ${m.tab === "roles" ? "active" : ""}" data-orch-tab="roles" type="button" ${saving ? "disabled" : ""}>${tHtml("团队角色 · 公司构架")}</button>
+    </div>
+  `;
+
+  const flowTabHtml = `
+    <div class="modal-desc">${tHtml("选好公司岗位，把同一任务交给多个 AI 按组织构架协同：执行层动手，审核层挑错，决策层拍板。")}</div>
+    <div class="orch-mode-row">
+      <button class="orch-mode-card ${m.mode === "pipeline" ? "active" : ""}" data-orch-mode="pipeline" type="button" ${saving ? "disabled" : ""}>
+        <span class="orch-mode-title">${tHtml("接力流水线")}</span>
+        <span class="orch-mode-desc">${tHtml("按顺序接力：上一步产出自动交给下一步，可暂停、单步重试、改写中间结果。")}</span>
+      </button>
+      <button class="orch-mode-card ${m.mode === "cross_review" ? "active" : ""}" data-orch-mode="cross_review" type="button" ${saving ? "disabled" : ""}>
+        <span class="orch-mode-title">${tHtml("互评汇总")}</span>
+        <span class="orch-mode-desc">${tHtml("各自独立作答，再交给裁判 AI 交叉核对、整合成最终结论。")}</span>
+      </button>
+    </div>
+    <div class="orch-template-row">
+      <span class="orch-template-label">${tHtml("组织模板：")}</span>
+      ${templates
+        .map(
+          (tpl) =>
+            `<button class="orch-template-chip ${m.templateId === tpl.id ? "active" : ""}" data-orch-template="${escapeHtml(tpl.id)}" type="button" title="${escapeHtml(t(tpl.description))}" ${saving ? "disabled" : ""}>${escapeHtml(t(tpl.name))}</button>`
+        )
+        .join("")}
+    </div>
+    <label class="orch-field full">
+      <span>${tHtml("流程名称")}</span>
+      <input id="modal-orch-title" class="modal-input" maxlength="60" placeholder="${tHtml("例如：立项评审会 · 2026-12")}" value="${escapeHtml(m.titleDraft)}" ${saving ? "disabled" : ""} />
+    </label>
+    <label class="orch-field full">
+      <span>${tHtml("本场协同的任务目标")}</span>
+      <textarea id="modal-orch-prompt" class="modal-textarea" rows="3" maxlength="4000" placeholder="${tHtml("例如：为「昆仑」设计一个不增加成本的多 AI 协同功能方案")}" ${saving ? "disabled" : ""}>${escapeHtml(m.promptDraft)}</textarea>
+    </label>
+    <div class="orch-chart">${orgChartHtml}</div>
+    <div class="orch-steps">${stepsHtml}</div>
+    <button class="mini-btn orch-add-step" data-orch-add-step="1" type="button" ${m.steps.length >= (m.mode === "cross_review" ? 8 : 6) || saving ? "disabled" : ""}>${m.mode === "cross_review" ? t("＋ 添加一位作答 AI") : t("＋ 添加一步")}</button>
+  `;
+
+  const rolesTabHtml = `
+    <div class="modal-desc">${tHtml("给每位 AI 设一个公司岗位与职责；岗位会注入到它每轮的提示词里，并在协同视图中按「执行层 → 审核层 → 决策层」展示。")}</div>
+    <div class="role-list">${rolesRowsHtml || `<div class="group-picker-empty">${tHtml("暂无成员")}</div>`}</div>
+    <div class="orch-preset-box">
+      <div class="orch-preset-title">${tHtml("岗位预设（可跨群聊复用）")}</div>
+      <div class="orch-preset-list">${presetsHtml}</div>
+      <div class="orch-preset-form">
+        <input class="modal-input" id="modal-orch-preset-title" maxlength="40" placeholder="${tHtml("岗位名称")}" value="${escapeHtml(m.presetTitleDraft)}" ${saving ? "disabled" : ""} />
+        <select class="modal-input modal-select" id="modal-orch-preset-layer" ${saving ? "disabled" : ""}>
+          ${GROUP_ORG_LAYERS.map(
+            (l) => `<option value="${l.id}" ${m.presetLayerDraft === l.id ? "selected" : ""}>${escapeHtml(t(l.label))}</option>`
+          ).join("")}
+        </select>
+        <input class="modal-input" id="modal-orch-preset-duty" maxlength="600" placeholder="${tHtml("职责说明")}" value="${escapeHtml(m.presetDutyDraft)}" ${saving ? "disabled" : ""} />
+        <button class="mini-btn primary-text" data-orch-add-preset="1" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 添加预设")}</button>
+      </div>
+    </div>
+    ${
+      savedTemplatesHtml
+        ? `<div class="orch-preset-box"><div class="orch-preset-title">${tHtml("我保存的组织模板")}</div><div class="orch-preset-list">${savedTemplatesHtml}</div></div>`
+        : ""
+    }
+  `;
+
+  const footerHtml =
+    m.tab === "roles"
+      ? `
+        <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
+        <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中…") : t("保存团队角色")}</button>
+      `
+      : `
+        <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
+        <button id="modal-orch-save-template-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("保存为组织模板")}</button>
+        <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("启动中…") : t("开始协同")}</button>
+      `;
+
+  return `
+    <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+      <div class="modal-card group-knowledge-modal-card orch-modal-card">
+        <div class="modal-title">${tHtml("多 AI 协同编排 · {0}", escapeHtml(group.name))}</div>
+        ${tabsHtml}
+        ${m.tab === "flow" ? flowTabHtml : rolesTabHtml}
+        ${m.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(m.error))}</div>` : ""}
+        <div class="modal-footer">${footerHtml}</div>
+      </div>
+    </div>
+  `;
+}
+
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   const platform = state.platform;
   if (modal.kind === "none") return "";
+  if (modal.kind === "group-orchestration") {
+    return renderGroupOrchestrationModal(state);
+  }
   if (modal.kind === "update") {
     return renderUpdateModal();
   }
@@ -8102,6 +8688,9 @@ async function openGroupKnowledgeModal(
       member: { ...r.member },
       role: r.role,
       cueAgentUid: r.cueAgentUid ?? null,
+      title: r.title ?? "",
+      duty: r.duty ?? "",
+      layer: r.layer ?? "exec",
     })),
     skillNameDraft: "",
     skillDescDraft: "",
@@ -8692,6 +9281,325 @@ function getLatestRoundCompletedReplies(
   return { userText: group.messages[lastUserIdx].content.trim(), replies };
 }
 
+function orchestrationStatusLabel(status: GroupOrchestrationRunStatus): string {
+  switch (status) {
+    case "running":
+      return "协同中";
+    case "paused":
+      return "已暂停";
+    case "done":
+      return "已完成";
+    case "failed":
+      return "有步骤失败";
+    case "cancelled":
+      return "已取消";
+    default:
+      return "未知";
+  }
+}
+
+function orchestrationStepStatusLabel(status: GroupOrchestrationStepStatus): string {
+  switch (status) {
+    case "pending":
+      return "待执行";
+    case "running":
+      return "执行中";
+    case "waiting":
+      return "等待同层";
+    case "done":
+      return "已完成";
+    case "failed":
+      return "失败";
+    case "skipped":
+      return "已跳过";
+    default:
+      return "未知";
+  }
+}
+
+function orchestrationKindLabel(kind: GroupOrchestrationKind): string {
+  return kind === "cross_review" ? t("互评汇总") : t("接力流水线");
+}
+
+function formatDurationMs(ms: number | null | undefined): string {
+  if (!ms || ms <= 0) return "";
+  if (ms < 1000) return `${ms}ms`;
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
+  const mins = Math.floor(seconds / 60);
+  return `${mins}m${Math.round(seconds % 60)}s`;
+}
+
+function rolePresetCatalog(state: ManagerSnapshot): GroupRolePreset[] {
+  const catalog = (state.rolePresets ?? []).filter((p) => p && p.title?.trim());
+  return catalog.length > 0 ? catalog : BUILTIN_ROLE_PRESETS;
+}
+
+function localizeRoleTitle(title: string): string {
+  const clean = title.trim();
+  return clean ? t(clean) : "";
+}
+
+function memberRoleRecord(group: GroupChatRecord, member: AccountKey): GroupMemberRole | undefined {
+  return (group.memberRoles ?? []).find((r) => sameAccountKey(r.member, member));
+}
+
+function memberEffectiveRole(group: GroupChatRecord, member: AccountKey): string {
+  const rec = memberRoleRecord(group, member);
+  if (!rec) return "";
+  return (rec.title?.trim() || rec.role?.trim() || "").trim();
+}
+
+/** 最近一轮（最后一条我发的消息之后）的 AI 回复，供并行对比使用。 */
+function getLatestRoundEntries(
+  group: GroupChatRecord
+): { userMessage: GroupChatMessage; replies: GroupChatMessage[] } | null {
+  let lastUserIdx = -1;
+  for (let i = group.messages.length - 1; i >= 0; i -= 1) {
+    if (group.messages[i].role === "user") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx < 0) return null;
+  const replies = group.messages
+    .slice(lastUserIdx + 1)
+    .filter((m) => m.role === "assistant");
+  if (replies.length < 2) return null;
+  return { userMessage: group.messages[lastUserIdx], replies };
+}
+
+function buildOrchestrationMarkdown(
+  state: ManagerSnapshot,
+  group: GroupChatRecord,
+  run: GroupOrchestrationRun
+): string {
+  const lines: string[] = [];
+  lines.push(`# ${run.title || group.name}`);
+  lines.push("");
+  lines.push(`- 群聊：${group.name}`);
+  lines.push(`- 协同模式：${orchestrationKindLabel(run.kind)}`);
+  lines.push(`- 状态：${t(orchestrationStatusLabel(run.status))}`);
+  lines.push(`- 时间：${new Date(run.createdAtMs).toLocaleString()}`);
+  if (run.templateName) lines.push(`- 组织模板：${run.templateName}`);
+  lines.push("");
+  lines.push("## 任务目标");
+  lines.push("");
+  lines.push(run.prompt.trim());
+  lines.push("");
+  lines.push("## 协同流程");
+  lines.push("");
+  for (const [idx, step] of run.steps.entries()) {
+    const meta = resolveMemberMeta(state, step.member);
+    const role = localizeRoleTitle(step.roleTitle);
+    lines.push(
+      `### ${idx + 1}. ${step.label || t("步骤 {0}", idx + 1)}${role ? ` · ${role}` : ""} · ${orgLayerLabel(step.layer)}`
+    );
+    lines.push("");
+    lines.push(
+      `- 执行 AI：${meta.alias}（${meta.providerShort}）　状态：${t(orchestrationStepStatusLabel(step.status))}${step.durationMs ? `　耗时：${formatDurationMs(step.durationMs)}` : ""}`
+    );
+    if (step.instruction.trim()) {
+      lines.push(`- 本步指令：${step.instruction.trim()}`);
+    }
+    lines.push("");
+    lines.push(step.output.trim() || (step.error ? `> ${step.error}` : "> （暂无产出）"));
+    lines.push("");
+  }
+  if (run.conclusion.trim()) {
+    lines.push("## 最终结论");
+    lines.push("");
+    lines.push(run.conclusion.trim());
+    lines.push("");
+  }
+  return `${lines.join("\n").replace(/\n{3,}/g, "\n\n").trim()}\n`;
+}
+
+function renderOrchestrationPanel(state: ManagerSnapshot, group: GroupChatRecord): string {
+  const run = group.orchestration;
+  if (!run) return "";
+  const collapsed = Boolean(orchestrationPanelCollapsed[group.id]);
+  const doneCount = run.steps.filter((s) => s.status === "done").length;
+  const isBusy = run.status === "running";
+  const canResume = run.status === "paused" || run.status === "failed";
+  const canCancel = run.status === "running" || run.status === "paused";
+  const statusTone =
+    run.status === "running"
+      ? "running"
+      : run.status === "done"
+        ? "done"
+        : run.status === "failed"
+          ? "failed"
+          : run.status === "cancelled"
+            ? "cancelled"
+            : "paused";
+
+  const layerSections = GROUP_ORG_LAYERS.map((layer) => {
+    const items = run.steps
+      .map((step, idx) => ({ step, idx }))
+      .filter(({ step }) => step.layer === layer.id);
+    if (items.length === 0) return "";
+    return `
+      <div class="orch-chart-layer layer-${layer.id}">
+        <div class="orch-chart-layer-head"><span class="orch-layer-pill layer-${layer.id}">${escapeHtml(t(layer.label))}</span></div>
+        <div class="orch-run-steps">
+          ${items
+            .map(({ step, idx }) => {
+              const meta = resolveMemberMeta(state, step.member);
+              const role = localizeRoleTitle(step.roleTitle);
+              const duration = formatDurationMs(step.durationMs);
+              const isEditing =
+                orchestrationStepEditor &&
+                orchestrationStepEditor.groupId === group.id &&
+                orchestrationStepEditor.stepId === step.id;
+              return `
+                <div class="orch-run-step status-${step.status} ${isEditing ? "editing" : ""}">
+                  <div class="orch-run-step-main">
+                    <span class="orch-step-index ${step.status}">${idx + 1}</span>
+                    <span class="orch-run-step-label">${escapeHtml(step.label || t("步骤 {0}", idx + 1))}</span>
+                    ${role ? `<span class="orch-run-step-role">${escapeHtml(role)}</span>` : ""}
+                    <span class="orch-run-step-member">${escapeHtml(meta.alias)}</span>
+                    <span class="orch-step-status ${step.status}">${escapeHtml(t(orchestrationStepStatusLabel(step.status)))}</span>
+                    ${duration ? `<span class="orch-run-step-duration">${escapeHtml(duration)}</span>` : ""}
+                    <span class="orch-run-step-ops">
+                      ${step.status === "failed" ? `<button class="mini-btn primary-text" data-orch-retry-step="${escapeHtml(step.id)}" type="button">${tHtml("重试")}</button>` : ""}
+                      ${step.status === "done" ? `<button class="mini-btn" data-orch-edit-step="${escapeHtml(step.id)}" type="button">${tHtml("改写")}</button>` : ""}
+                    </span>
+                  </div>
+                  ${step.status === "failed" && step.error ? `<div class="orch-run-step-error">${escapeHtml(tBackend(step.error))}</div>` : ""}
+                  ${isEditing ? renderOrchestrationStepEditor(state, group, run, step) : ""}
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  return `
+    <div class="orch-panel">
+      <div class="orch-panel-head">
+        <button class="orch-panel-toggle" data-orch-panel-toggle="1" type="button" title="${tHtml(collapsed ? "展开协同进度" : "收起协同进度")}">${collapsed ? "▸" : "▾"}</button>
+        <span class="orch-panel-kind">${escapeHtml(t(orchestrationKindLabel(run.kind)))}</span>
+        <span class="orch-panel-title">${escapeHtml(run.title || group.name)}</span>
+        <span class="orch-run-status ${statusTone}">${escapeHtml(t(orchestrationStatusLabel(run.status)))}</span>
+        <span class="orch-run-progress">${t("{0}/{1} 步", doneCount, run.steps.length)}</span>
+        <span class="orch-panel-spacer"></span>
+        ${isBusy ? `<button class="mini-btn" data-orch-action="pause" type="button">${tHtml("暂停")}</button>` : ""}
+        ${canResume ? `<button class="mini-btn primary-text" data-orch-action="resume" type="button">${tHtml("继续")}</button>` : ""}
+        ${canCancel ? `<button class="mini-btn danger-text" data-orch-action="cancel" type="button">${tHtml("取消")}</button>` : ""}
+        <button class="mini-btn" data-orch-copy-conclusion="1" type="button" ${run.conclusion.trim() ? "" : "disabled"}>${tHtml("复制结论")}</button>
+        <button class="mini-btn" data-orch-export="1" type="button">${tHtml("导出 Markdown")}</button>
+      </div>
+      ${
+        collapsed
+          ? ""
+          : `
+        <div class="orch-panel-body">
+          <div class="orch-panel-prompt"><span class="orch-panel-prompt-label">${tHtml("任务目标")}</span>${escapeHtml(run.prompt.trim().slice(0, 400))}</div>
+          <div class="orch-chart run">${layerSections}</div>
+          ${
+            run.conclusion.trim()
+              ? `<div class="orch-conclusion">
+                  <div class="orch-conclusion-head"><span>${tHtml("最终结论")}</span></div>
+                  <div class="orch-conclusion-body md-rendered">${renderMessageTextWithMentions(run.conclusion, [])}</div>
+                </div>`
+              : `
+              <div class="orch-panel-hint">${escapeHtml(
+                run.status === "running"
+                  ? t("协同执行中，可随时暂停；已完成的步骤可单独改写后再继续。")
+                  : run.status === "paused"
+                    ? t("已暂停：可改写已完成的中间结果，然后点「继续」从下一步开始（会自动改用新内容）。")
+                    : run.status === "failed"
+                      ? t("有步骤失败：可点该步「重试」，然后「继续」推进剩余步骤。")
+                      : t("协同已结束。")
+              )}</div>
+            `
+          }
+        </div>
+      `
+      }
+    </div>
+  `;
+}
+
+function renderOrchestrationStepEditor(
+  state: ManagerSnapshot,
+  group: GroupChatRecord,
+  run: GroupOrchestrationRun,
+  step: GroupOrchestrationStep
+): string {
+  const editor = orchestrationStepEditor;
+  if (!editor || editor.groupId !== group.id || editor.stepId !== step.id) return "";
+  const meta = resolveMemberMeta(state, step.member);
+  return `
+    <div class="orch-step-editor">
+      <div class="orch-step-editor-hint">${tHtml("改写后保存会自动暂停，可点「继续」让 {0} 接着处理新内容", escapeHtml(meta.alias))}</div>
+      <textarea class="modal-textarea orch-step-editor-text" rows="6" data-orch-step-editor-text="1" ${editor.busy ? "disabled" : ""}>${escapeHtml(editor.text)}</textarea>
+      <div class="orch-step-editor-ops">
+        <button class="mini-btn" data-orch-step-editor-cancel="1" type="button" ${editor.busy ? "disabled" : ""}>${tHtml("取消")}</button>
+        <button class="mini-btn primary-text" data-orch-step-editor-save="${escapeHtml(run.id)}" data-orch-step-id="${escapeHtml(step.id)}" type="button" ${editor.busy ? "disabled" : ""}>${editor.busy ? t("保存中…") : t("保存改写")}</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderComparePanel(state: ManagerSnapshot, group: GroupChatRecord): string {
+  if (!compareViewGroups.has(group.id)) return "";
+  const round = getLatestRoundEntries(group);
+  if (!round) {
+    return `
+      <div class="compare-panel">
+        <div class="compare-panel-head">
+          <span class="compare-panel-title">${tHtml("并行对比视图")}</span>
+          <span class="compare-panel-hint">${tHtml("发送一次后，多个 AI 的回复会并排显示在这里")}</span>
+          <button class="mini-btn" data-compare-close="1" type="button">${tHtml("关闭")}</button>
+        </div>
+      </div>
+    `;
+  }
+  const cards = round.replies
+    .map((msg) => {
+      const meta = msg.sender ? resolveMemberMeta(state, msg.sender) : null;
+      const role = msg.sender ? localizeRoleTitle(memberEffectiveRole(group, msg.sender)) : "";
+      const duration = formatDurationMs(msg.durationMs);
+      const statusLabel = msg.status === "done" ? "" : t(orchestrationStepStatusLabel(msg.status === "error" ? "failed" : msg.status === "needs_auth" ? "failed" : msg.status === "queued" ? "pending" : "running"));
+      return `
+        <div class="compare-card ${msg.adopted ? "adopted" : ""} status-${msg.status}">
+          <div class="compare-card-head">
+            ${renderMemberAvatarNode(state, meta?.acc, msg.senderName, "mini", meta?.ext?.kind)}
+            <div class="compare-card-who">
+              <span class="compare-card-name">${escapeHtml(msg.senderName)}</span>
+              <span class="compare-card-sub">${escapeHtml(meta?.providerShort ?? "")}${role ? ` · ${escapeHtml(role)}` : ""}${duration ? ` · ${escapeHtml(duration)}` : ""}</span>
+            </div>
+            ${msg.adopted ? `<span class="compare-adopted-badge">${tHtml("已采纳")}</span>` : statusLabel ? `<span class="compare-status-badge">${escapeHtml(statusLabel)}</span>` : ""}
+          </div>
+          <div class="compare-card-body md-rendered">${
+            msg.content.trim()
+              ? renderMessageTextWithMentions(msg.content, [])
+              : `<span class="compare-card-empty">${escapeHtml(msg.error ? tBackend(msg.error) : t("等待回复…"))}</span>`
+          }</div>
+          <div class="compare-card-ops">
+            <button class="mini-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button>
+            <button class="mini-btn ${msg.adopted ? "" : "primary-text"}" data-adopt-msg-id="${escapeHtml(msg.id)}" type="button" ${msg.content.trim() ? "" : "disabled"}>${msg.adopted ? t("取消采纳") : t("采纳为结论")}</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+  return `
+    <div class="compare-panel">
+      <div class="compare-panel-head">
+        <span class="compare-panel-title">${tHtml("并行对比 · 本轮 {0} 个 AI", round.replies.length)}</span>
+        <span class="compare-panel-prompt" title="${escapeHtml(round.userMessage.content)}">${escapeHtml(round.userMessage.content.slice(0, 80))}</span>
+        <button class="mini-btn" data-compare-close="1" type="button">${tHtml("关闭")}</button>
+      </div>
+      <div class="compare-grid">${cards}</div>
+    </div>
+  `;
+}
+
 function renderGroupRightStage(state: ManagerSnapshot): string {
   const activeGroup = state.activeGroupId
     ? state.groupChats.find((g) => g.id === state.activeGroupId)
@@ -8713,6 +9621,18 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   }
 
   const workflowMode: GroupWorkflowMode = activeGroup.workflowMode ?? "parallel";
+  const orchestrationMode: GroupOrchestrationKind | null =
+    workflowMode === "pipeline"
+      ? "pipeline"
+      : workflowMode === "cross_review" || workflowMode === "review"
+        ? "cross_review"
+        : null;
+  const workflowButtonActive = (mode: GroupOrchestrationKind | "parallel" | "a2a_relay") => {
+    if (mode === "cross_review") {
+      return workflowMode === "cross_review" || workflowMode === "review";
+    }
+    return workflowMode === mode;
+  };
   const maxRelayHops = activeGroup.maxRelayHops ?? 2;
   const draftVal = groupDrafts[activeGroup.id] ?? "";
   const selectedTargets = (groupTargets[activeGroup.id] ?? []).filter((t) =>
@@ -8785,7 +9705,12 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     providerShort: memberProviderTag(m.key.providerId),
     categoryId: resolveMemberCategory(state, m.key).id,
   }));
-  const targetHint = formatComposerHintText(
+  const targetHint = orchestrationMode
+    ? t(
+        "{0}模式：点击「发起协同」按公司构架编排；也可直接发送，用当前草稿作为任务目标去配置流程",
+        orchestrationKindLabel(orchestrationMode)
+      )
+    : formatComposerHintText(
     draftVal,
     selectedTargets,
     composerMembers,
@@ -8978,6 +9903,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     ${meta ? `<span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>` : ""}
                     ${msg.autoRoutedChannel ? `<span class="group-auto-pill" title="${tHtml("由渠道按剩余额度自动选号")}">${tHtml("自动选号")}</span>` : ""}
                     ${stagePill}
+                    ${msg.adopted ? `<span class="group-adopted-pill">${tHtml("已采纳")}</span>` : ""}
+                    ${msg.durationMs ? `<span class="group-duration-pill">${escapeHtml(formatDurationMs(msg.durationMs))}</span>` : ""}
                     ${statusPill}
                   </div>
                   <div class="group-bubble assistant ${msg.status === "needs_auth" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
@@ -9039,6 +9966,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         </div>
       </div>
       <div class="group-header-actions wx-group-hdr-ops">
+        <button id="group-orchestration-btn" class="wx-hdr-btn ${activeGroup.orchestration && activeGroup.orchestration.status === "running" ? "active" : ""}" type="button" title="${tHtml("多 AI 协同编排（公司构架 / 流水线 / 互评汇总）")}">${tHtml("协作编排")}</button>
+        <button id="group-compare-toggle-btn" class="wx-hdr-btn ${compareViewGroups.has(activeGroup.id) ? "active" : ""}" type="button" title="${tHtml("并行对比视图")}">${tHtml("对比视图")}</button>
         <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
         <button id="group-knowledge-btn" class="wx-hdr-btn ${knowledgeCount > 0 ? "active" : ""}" type="button" title="${tHtml("共享上下文与技能")}">${tHtml("知识库{0}", knowledgeCount > 0 ? ` (${knowledgeCount})` : "")}</button>
       </div>
@@ -9054,6 +9983,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <span class="wx-group-count-txt">(${activeGroup.members.length})</span>
         </div>
         <div class="wx-mob-group-right">
+          <button id="group-orchestration-btn" class="wx-hdr-btn icon-only ${activeGroup.orchestration && activeGroup.orchestration.status === "running" ? "active" : ""}" type="button" title="${tHtml("多 AI 协同编排")}">${ICON_GROUP}</button>
+          <button id="group-compare-toggle-btn" class="wx-hdr-btn icon-only ${compareViewGroups.has(activeGroup.id) ? "active" : ""}" type="button" title="${tHtml("并行对比视图")}">${ICON_EDIT}</button>
           <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
           <button id="mobile-group-tools-toggle-btn" class="wx-hdr-btn icon-only ${mobileGroupToolsOpen ? "active" : ""}" type="button" title="${tHtml("群成员与工具")}">${ICON_MORE_DOTS}</button>
         </div>
@@ -9152,6 +10083,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             <div class="group-export-hint">${escapeHtml(groupMarkdownExport.note)}</div>
           </div>`
         : ""}
+      ${renderOrchestrationPanel(state, activeGroup)}
+      ${renderComparePanel(state, activeGroup)}
       <div class="group-messages" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${msgsHtml}</div>
       <div class="group-composer ${!isMobile ? "wx-group-composer" : ""}">
         ${
@@ -9160,10 +10093,16 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <div class="wx-composer-toolbar">
             <div class="wx-toolbar-left">
               <div class="workflow-mode-group compact">
-                <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行")}</button>
-                <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审")}</button>
-                <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("接力")}</button>
+                <button class="workflow-mode-btn ${workflowButtonActive("parallel") ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行对比")}</button>
+                <button class="workflow-mode-btn ${workflowButtonActive("pipeline") ? "active" : ""}" data-workflow-mode="pipeline" type="button">${tHtml("接力流水线")}</button>
+                <button class="workflow-mode-btn ${workflowButtonActive("cross_review") ? "active" : ""}" data-workflow-mode="cross_review" type="button">${tHtml("互评汇总")}</button>
+                <button class="workflow-mode-btn ${workflowButtonActive("a2a_relay") ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("A2A 接力")}</button>
               </div>
+              ${
+                orchestrationMode
+                  ? `<button id="group-orchestration-launch-btn" class="wx-toolbar-chip orch-launch-chip" type="button">${tHtml("⚙ 配置流程")}</button>`
+                  : ""
+              }
               ${
                 workflowMode === "a2a_relay"
                   ? `<div class="workflow-hops-group compact">
@@ -9207,10 +10146,12 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div class="group-workflow-bar">
           <div class="workflow-mode-group">
             <span class="workflow-label">${tHtml("模式")}</span>
-            <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行")}</button>
-            <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审流")}</button>
-            <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("A2A接力")}</button>
+            <button class="workflow-mode-btn ${workflowButtonActive("parallel") ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行对比")}</button>
+            <button class="workflow-mode-btn ${workflowButtonActive("pipeline") ? "active" : ""}" data-workflow-mode="pipeline" type="button">${tHtml("接力流水线")}</button>
+            <button class="workflow-mode-btn ${workflowButtonActive("cross_review") ? "active" : ""}" data-workflow-mode="cross_review" type="button">${tHtml("互评汇总")}</button>
+            <button class="workflow-mode-btn ${workflowButtonActive("a2a_relay") ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("A2A 接力")}</button>
           </div>
+          ${orchestrationMode ? `<button id="group-orchestration-launch-btn" class="mini-btn primary-text" type="button">${tHtml("⚙ 配置公司构架流程")}</button>` : ""}
           ${workflowMode === "a2a_relay" ? `
             <div class="workflow-hops-group">
               <span class="workflow-label">${tHtml("接力上限")}</span>
@@ -9289,7 +10230,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               maxlength="4000"
               placeholder="${isMobilePlatform(state.platform) ? t("输入消息，@ 点名，/ 调出模板…") : t("输入消息，输入 @ 可点名成员，输入 / 可调出提示词模板（Enter 发送，Shift+Enter 换行）")}"
             >${escapeHtml(draftVal)}</textarea>
-            <button id="group-send-btn" class="btn primary group-send-btn" type="button" ${groupSending ? "disabled" : ""}>${groupSending ? t("发送中…") : t("发送")}</button>
+            <button id="group-send-btn" class="btn primary group-send-btn" type="button" ${groupSending ? "disabled" : ""}>${groupSending ? t("发送中…") : orchestrationMode ? t("编排…") : t("发送")}</button>
           </div>
         </div>
       </div>
@@ -9326,6 +10267,10 @@ function render(): void {
     "ext-agent-workdir-input",
     "group-chat-input",
     "group-search-input",
+    "modal-orch-prompt",
+    "modal-orch-title",
+    "modal-orch-preset-title",
+    "modal-orch-preset-duty",
     "cue-direct-input",
     "direct-search-input",
     "cue-token-input",
@@ -10131,6 +11076,467 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
+  const activeGroupForGate = () =>
+    state.activeGroupId
+      ? state.groupChats.find((g) => g.id === state.activeGroupId)
+      : undefined;
+
+  document.querySelector("#group-orchestration-btn")?.addEventListener("click", async () => {
+    const group = activeGroupForGate();
+    if (!group) return;
+    await openGroupOrchestrationModal(state, group, {
+      prompt: (groupDrafts[group.id] ?? "").trim(),
+    });
+  });
+
+  document.querySelector("#group-orchestration-launch-btn")?.addEventListener("click", async () => {
+    const group = activeGroupForGate();
+    if (!group) return;
+    const mode = group.workflowMode ?? "parallel";
+    await openGroupOrchestrationModal(state, group, {
+      mode: mode === "pipeline" ? "pipeline" : "cross_review",
+      prompt: (groupDrafts[group.id] ?? "").trim(),
+    });
+  });
+
+  document.querySelector("#group-compare-toggle-btn")?.addEventListener("click", () => {
+    const group = activeGroupForGate();
+    if (!group) return;
+    if (compareViewGroups.has(group.id)) {
+      compareViewGroups.delete(group.id);
+    } else {
+      compareViewGroups.add(group.id);
+    }
+    rerenderPreservingScroll();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-compare-close]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const group = activeGroupForGate();
+      if (!group) return;
+      compareViewGroups.delete(group.id);
+      rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-adopt-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const group = activeGroupForGate();
+      const msgId = btn.dataset.adoptMsgId;
+      if (!group || !msgId || modal.kind !== "none") return;
+      await callCommand("adopt_group_message", { groupId: group.id, msgId });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-orch-panel-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const group = activeGroupForGate();
+      if (!group) return;
+      orchestrationPanelCollapsed[group.id] = !orchestrationPanelCollapsed[group.id];
+      rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-orch-action]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const group = activeGroupForGate();
+      const action = btn.dataset.orchAction;
+      const run = group?.orchestration;
+      if (!group || !run || !action || modal.kind !== "none") return;
+      await callCommand("group_orchestration_action", {
+        groupId: group.id,
+        runId: run.id,
+        action,
+        stepId: null,
+        output: null,
+      });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-orch-retry-step]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const group = activeGroupForGate();
+      const stepId = btn.dataset.orchRetryStep;
+      const run = group?.orchestration;
+      if (!group || !run || !stepId || modal.kind !== "none") return;
+      await callCommand("group_orchestration_action", {
+        groupId: group.id,
+        runId: run.id,
+        action: "retry_step",
+        stepId,
+        output: null,
+      });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-orch-edit-step]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const group = activeGroupForGate();
+      const stepId = btn.dataset.orchEditStep;
+      const run = group?.orchestration;
+      if (!group || !run || !stepId) return;
+      const step = run.steps.find((s) => s.id === stepId);
+      orchestrationStepEditor = {
+        groupId: group.id,
+        runId: run.id,
+        stepId,
+        text: step?.output ?? "",
+      };
+      rerenderPreservingScroll();
+      document
+        .querySelector<HTMLTextAreaElement>("[data-orch-step-editor-text]")
+        ?.focus();
+    });
+  });
+
+  document.querySelectorAll<HTMLTextAreaElement>("[data-orch-step-editor-text]").forEach((area) => {
+    area.addEventListener("input", () => {
+      if (orchestrationStepEditor) {
+        orchestrationStepEditor.text = area.value;
+      }
+    });
+  });
+
+  document.querySelector("[data-orch-step-editor-cancel]")?.addEventListener("click", () => {
+    orchestrationStepEditor = null;
+    rerenderPreservingScroll();
+  });
+
+  document
+    .querySelector<HTMLButtonElement>("[data-orch-step-editor-save]")
+    ?.addEventListener("click", async () => {
+      const group = activeGroupForGate();
+      const editor = orchestrationStepEditor;
+      if (!group || !editor || editor.busy) return;
+      if (!editor.text.trim()) {
+        setGroupExportNote(t("改写内容不能为空"), true);
+        rerenderPreservingScroll();
+        return;
+      }
+      editor.busy = true;
+      rerenderPreservingScroll();
+      const ok = await callCommand("group_orchestration_action", {
+        groupId: group.id,
+        runId: editor.runId,
+        action: "update_step_output",
+        stepId: editor.stepId,
+        output: editor.text,
+      });
+      orchestrationStepEditor = null;
+      if (!ok) {
+        setGroupExportNote(t("改写保存失败，请稍后重试"), true);
+      }
+      rerenderPreservingScroll();
+    });
+
+  document.querySelector("[data-orch-copy-conclusion]")?.addEventListener("click", () => {
+    const group = activeGroupForGate();
+    const conclusion = group?.orchestration?.conclusion?.trim();
+    if (!conclusion) return;
+    void copyTextWithFlash(conclusion, null);
+  });
+
+  document.querySelector("[data-orch-export]")?.addEventListener("click", () => {
+    const group = activeGroupForGate();
+    const run = group?.orchestration;
+    if (!group || !run) return;
+    groupMarkdownExport = {
+      title: t("协同记录 · {0}", run.title || group.name),
+      markdown: buildOrchestrationMarkdown(state, group, run),
+      note: t("包含任务目标、各步骤产出与最终结论，可直接粘贴到文档。"),
+    };
+    rerenderPreservingScroll();
+  });
+
+  if (modal.kind === "group-orchestration") {
+    const m = modal;
+    const stepByKey = (key: string | undefined) =>
+      key ? m.steps.find((s) => s.key === key) : undefined;
+    const presets2 = (title: string) =>
+      rolePresetCatalog(state).find((p) => p.title === title || t(p.title) === title);
+    const templates = [...builtinOrgTemplates(), ...(state.orgTemplates ?? [])];
+    const groupForModal = state.groupChats.find((g) => g.id === m.groupId);
+
+    document.querySelectorAll<HTMLButtonElement>("[data-orch-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.dataset.orchTab;
+        if (tab === "flow" || tab === "roles") {
+          m.tab = tab;
+          render();
+        }
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-orch-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.orchMode as GroupOrchestrationKind | undefined;
+        if (!mode || mode === m.mode || !groupForModal) return;
+        m.mode = mode;
+        const tpl = builtinOrgTemplates().find((tpl) => tpl.kind === mode);
+        if (tpl) {
+          m.templateId = tpl.id;
+          m.steps = applyOrgTemplateToSteps(state, groupForModal, tpl);
+        } else {
+          m.templateId = "";
+          m.steps = defaultOrchestrationSteps(state, groupForModal, mode);
+        }
+        render();
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-orch-template]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tpl = templates.find((item) => item.id === btn.dataset.orchTemplate);
+        if (!tpl || !groupForModal) return;
+        m.templateId = tpl.id;
+        m.mode = tpl.kind;
+        m.steps = applyOrgTemplateToSteps(state, groupForModal, tpl);
+        if (!m.titleDraft.trim()) m.titleDraft = t(tpl.name);
+        render();
+      });
+    });
+
+    document
+      .querySelector<HTMLInputElement>("#modal-orch-title")
+      ?.addEventListener("input", (ev) => {
+        m.titleDraft = (ev.currentTarget as HTMLInputElement).value;
+      });
+    document
+      .querySelector<HTMLTextAreaElement>("#modal-orch-prompt")
+      ?.addEventListener("input", (ev) => {
+        m.promptDraft = (ev.currentTarget as HTMLTextAreaElement).value;
+      });
+
+    document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-orch-field]").forEach((field) => {
+      field.addEventListener("input", () => {
+        const step = stepByKey(field.dataset.orchStepKey);
+        const key = field.dataset.orchField;
+        if (!step || !key) return;
+        const value = field.value;
+        if (key === "label") step.label = value;
+        else if (key === "roleTitle") step.roleTitle = value;
+        else if (key === "roleDuty") step.roleDuty = value;
+        else if (key === "instruction") step.instruction = value;
+      });
+    });
+
+    document.querySelectorAll<HTMLSelectElement>("[data-orch-preset]").forEach((select) => {
+      select.addEventListener("change", () => {
+        const step = stepByKey(select.dataset.orchStepKey);
+        if (!step) return;
+        const preset = presets2(select.value);
+        if (preset) {
+          step.roleTitle = preset.title;
+          step.roleDuty = preset.duty;
+          step.layer = preset.layer;
+        }
+        render();
+      });
+    });
+
+    document.querySelectorAll<HTMLSelectElement>("[data-orch-member]").forEach((select) => {
+      select.addEventListener("change", () => {
+        const step = stepByKey(select.dataset.orchStepKey);
+        if (!step) return;
+        const [providerId, uuid] = select.value.split("|");
+        if (providerId && uuid) {
+          step.member = { providerId: providerId as ProviderId, uuid };
+        }
+        render();
+      });
+    });
+
+    document.querySelectorAll<HTMLSelectElement>("[data-orch-layer]").forEach((select) => {
+      select.addEventListener("change", () => {
+        const step = stepByKey(select.dataset.orchStepKey);
+        if (!step) return;
+        step.layer = select.value as GroupOrgLayer;
+        render();
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-orch-move]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.orchStepKey;
+        const idx = m.steps.findIndex((s) => s.key === key);
+        if (idx < 0) return;
+        const dir = btn.dataset.orchMove === "up" ? -1 : 1;
+        const target = idx + dir;
+        if (target < 0 || target >= m.steps.length) return;
+        const [item] = m.steps.splice(idx, 1);
+        m.steps.splice(target, 0, item);
+        render();
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-orch-remove]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (m.steps.length <= 2) return;
+        const key = btn.dataset.orchStepKey;
+        m.steps = m.steps.filter((s) => s.key !== key);
+        render();
+      });
+    });
+
+    document.querySelector("[data-orch-add-step]")?.addEventListener("click", () => {
+      if (!groupForModal) return;
+      const pool = orchestrationMemberPool(state, groupForModal);
+      const next = pool[m.steps.length % Math.max(1, pool.length)];
+      const isJudgeMode = m.mode === "cross_review";
+      const newStep: GroupOrchestrationStepDraft & { key: string } = {
+        key: `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        label: isJudgeMode ? t("独立作答") : t("步骤 {0}", m.steps.length + 1),
+        roleTitle: "产品经理 / 需求拆解",
+        roleDuty: BUILTIN_ROLE_PRESETS[1].duty,
+        layer: "exec",
+        member: next,
+        instruction: t("完成本步工作并输出可接续的完整成果。"),
+      };
+      if (isJudgeMode) {
+        m.steps.splice(m.steps.length - 1, 0, newStep);
+      } else {
+        m.steps.push(newStep);
+      }
+      render();
+    });
+
+    document.querySelectorAll<HTMLSelectElement>("[data-orch-role-preset]").forEach((select) => {
+      select.addEventListener("change", () => {
+        const providerId = select.dataset.orchRoleProvider;
+        const uuid = select.dataset.orchRoleUuid;
+        const role = m.rolesDraft.find(
+          (r) => r.member.providerId === providerId && r.member.uuid === uuid
+        );
+        if (!role) return;
+        const preset = presets2(select.value);
+        if (preset) {
+          role.title = preset.title;
+          role.duty = preset.duty;
+          role.layer = preset.layer;
+          role.role = role.role?.trim() ? role.role : preset.title;
+        }
+        render();
+      });
+    });
+
+    document.querySelectorAll<HTMLInputElement>("[data-orch-role-title]").forEach((input) => {
+      input.addEventListener("input", () => {
+        const providerId = input.dataset.orchRoleProvider;
+        const uuid = input.dataset.orchRoleUuid;
+        const role = m.rolesDraft.find(
+          (r) => r.member.providerId === providerId && r.member.uuid === uuid
+        );
+        if (!role) return;
+        role.title = input.value;
+      });
+    });
+
+    document.querySelectorAll<HTMLInputElement>("[data-orch-role-duty]").forEach((input) => {
+      input.addEventListener("input", () => {
+        const providerId = input.dataset.orchRoleProvider;
+        const uuid = input.dataset.orchRoleUuid;
+        const role = m.rolesDraft.find(
+          (r) => r.member.providerId === providerId && r.member.uuid === uuid
+        );
+        if (!role) return;
+        role.duty = input.value;
+      });
+    });
+
+    document.querySelectorAll<HTMLSelectElement>("[data-orch-role-layer]").forEach((select) => {
+      select.addEventListener("change", () => {
+        const providerId = select.dataset.orchRoleProvider;
+        const uuid = select.dataset.orchRoleUuid;
+        const role = m.rolesDraft.find(
+          (r) => r.member.providerId === providerId && r.member.uuid === uuid
+        );
+        if (!role) return;
+        role.layer = select.value as GroupOrgLayer;
+        render();
+      });
+    });
+
+    document.querySelector("#modal-orch-preset-title")?.addEventListener("input", (ev) => {
+      m.presetTitleDraft = (ev.currentTarget as HTMLInputElement).value;
+    });
+    document.querySelector("#modal-orch-preset-duty")?.addEventListener("input", (ev) => {
+      m.presetDutyDraft = (ev.currentTarget as HTMLInputElement).value;
+    });
+    document.querySelector("#modal-orch-preset-layer")?.addEventListener("change", (ev) => {
+      m.presetLayerDraft = (ev.currentTarget as HTMLSelectElement).value as GroupOrgLayer;
+    });
+
+    document.querySelector("[data-orch-add-preset]")?.addEventListener("click", async () => {
+      const title = m.presetTitleDraft.trim();
+      if (!title) {
+        m.error = t("请先填写岗位名称");
+        render();
+        return;
+      }
+      const next: GroupRolePreset[] = [
+        ...rolePresetCatalog(state).filter((p) => p.title !== title),
+        {
+          id: `custom-${Date.now().toString(36)}`,
+          title,
+          duty: m.presetDutyDraft.trim(),
+          layer: m.presetLayerDraft,
+        },
+      ];
+      const ok = await callCommand("save_group_role_presets", { presets: next });
+      if (ok && modal.kind === "group-orchestration") {
+        m.presetTitleDraft = "";
+        m.presetDutyDraft = "";
+        render();
+      }
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-orch-delete-preset]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.orchDeletePreset;
+        const next = rolePresetCatalog(state).filter((p) => p.id !== id);
+        if (next.length === 0) return;
+        await callCommand("save_group_role_presets", { presets: next });
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-orch-delete-template]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.orchDeleteTemplate;
+        const next = (state.orgTemplates ?? []).filter((tpl) => tpl.id !== id);
+        await callCommand("save_group_org_templates", { templates: next });
+      });
+    });
+
+    document.querySelector("#modal-orch-save-template-btn")?.addEventListener("click", async () => {
+      if (!groupForModal || m.saving) return;
+      const name = m.titleDraft.trim() || t("我的组织模板");
+      const tpl: GroupOrgTemplate = {
+        id: `tpl-${Date.now().toString(36)}`,
+        name,
+        description: m.steps.map((s) => s.label).filter(Boolean).join(" → "),
+        kind: m.mode,
+        steps: m.steps.map((s) => ({
+          label: s.label,
+          roleTitle: s.roleTitle,
+          roleDuty: s.roleDuty,
+          layer: s.layer,
+          instruction: s.instruction,
+          member: s.member,
+        })),
+        createdAtMs: Date.now(),
+      };
+      const next = [
+        ...(state.orgTemplates ?? []).filter((tpl) => tpl.name !== name),
+        tpl,
+      ];
+      const ok = await callCommand("save_group_org_templates", { templates: next });
+      if (ok) {
+        setGroupExportNote(t("已保存组织模板「{0}」", name), false);
+        rerenderPreservingScroll();
+      }
+    });
+  }
+
   document.querySelectorAll<HTMLButtonElement>("[data-pin-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none" || !state.activeGroupId) return;
@@ -10438,9 +11844,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const submitGroupMessage = async () => {
     const gid = state.activeGroupId;
     if (!gid || groupSending) return;
+    const group = state.groupChats.find((g) => g.id === gid);
+    const mode = group?.workflowMode ?? "parallel";
+    if (group && (mode === "pipeline" || mode === "cross_review" || mode === "review")) {
+      await openGroupOrchestrationModal(state, group, {
+        mode: mode === "pipeline" ? "pipeline" : "cross_review",
+        prompt: (groupDrafts[gid] ?? "").trim(),
+      });
+      return;
+    }
     const raw = (groupDrafts[gid] ?? "").trim();
     if (!raw) return;
-    const group = state.groupChats.find((g) => g.id === gid);
     const chosen = (groupTargets[gid] ?? []).filter((t) =>
       group?.members.some((m) => sameAccountKey(m, t))
     );
@@ -14904,6 +16318,88 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (saved && modal === currentModal) {
         await setModal({ kind: "none" });
       }
+    } else if (currentModal.kind === "group-orchestration") {
+      if (currentModal.saving) return;
+      const orchModal = currentModal;
+      const groupForOrch = snapshot?.groupChats.find((g) => g.id === orchModal.groupId);
+      if (!groupForOrch) {
+        orchModal.error = t("群聊已不存在，请关闭后重新进入");
+        render();
+        return;
+      }
+      if (orchModal.tab === "roles") {
+        orchModal.saving = true;
+        orchModal.error = undefined;
+        render();
+        const ok = await callCommand("update_group_knowledge", {
+          groupId: orchModal.groupId,
+          sharedContext: groupForOrch.sharedContext ?? "",
+          sharedSkills: groupForOrch.sharedSkills ?? [],
+          memberRoles: orchModal.rolesDraft
+            .map((r) => ({
+              member: r.member,
+              role: (r.role ?? "").trim() || (r.title ?? "").trim(),
+              cueAgentUid: r.cueAgentUid || null,
+              title: (r.title ?? "").trim(),
+              duty: (r.duty ?? "").trim(),
+              layer: r.layer ?? "exec",
+            }))
+            .filter((r) => r.title.length > 0 || r.role.length > 0),
+        });
+        orchModal.saving = false;
+        if (ok && modal === currentModal) {
+          setGroupExportNote(t("团队角色已保存"), false);
+          await setModal({ kind: "none" });
+        } else {
+          render();
+        }
+        return;
+      }
+      const prompt = orchModal.promptDraft.trim();
+      if (!prompt) {
+        orchModal.error = t("请先填写本场协同的任务目标");
+        render();
+        return;
+      }
+      if (orchModal.steps.length < 2) {
+        orchModal.error = t("至少需要 2 个协同步骤");
+        render();
+        return;
+      }
+      const request: GroupOrchestrationRequest = {
+        kind: orchModal.mode,
+        title: orchModal.titleDraft.trim(),
+        prompt,
+        templateName:
+          [...builtinOrgTemplates(), ...(snapshot?.orgTemplates ?? [])].find(
+            (tpl) => tpl.id === orchModal.templateId
+          )?.name ?? null,
+        steps: orchModal.steps.map((step) => ({
+          label: step.label.trim(),
+          roleTitle: step.roleTitle.trim(),
+          roleDuty: step.roleDuty.trim(),
+          layer: step.layer,
+          member: step.member,
+          instruction: step.instruction.trim(),
+        })),
+      };
+      orchModal.saving = true;
+      orchModal.error = undefined;
+      render();
+      const ok = await callCommand("start_group_orchestration", {
+        groupId: orchModal.groupId,
+        request,
+      });
+      orchModal.saving = false;
+      if (ok) {
+        groupDrafts[orchModal.groupId] = "";
+        compareViewGroups.delete(orchModal.groupId);
+        if (modal === currentModal) {
+          await setModal({ kind: "none" });
+        }
+      } else {
+        render();
+      }
     } else if (currentModal.kind === "group-knowledge") {
       if (currentModal.saving) return;
       if (currentModal.tab === "adapters") {
@@ -14955,8 +16451,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               member: r.member,
               role: r.role.trim(),
               cueAgentUid: r.cueAgentUid || null,
+              title: (r.title ?? "").trim(),
+              duty: (r.duty ?? "").trim(),
+              layer: r.layer ?? "exec",
             }))
-            .filter((r) => r.role.length > 0 || Boolean(r.cueAgentUid)),
+            .filter((r) => r.role.length > 0 || Boolean(r.cueAgentUid) || r.title.length > 0),
         });
       } finally {
         currentModal.saving = false;

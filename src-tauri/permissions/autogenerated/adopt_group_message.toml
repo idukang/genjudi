@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-adopt-group-message"
+description = "Enables the adopt_group_message command without any pre-configured scope."
+commands.allow = ["adopt_group_message"]
+
+[[permission]]
+identifier = "deny-adopt-group-message"
+description = "Denies the adopt_group_message command without any pre-configured scope."
+commands.deny = ["adopt_group_message"]

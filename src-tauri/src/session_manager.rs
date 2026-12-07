@@ -17,8 +17,10 @@ use crate::storage::{
   AccountRecord, AccountsStoreFile, AppSettings, AuthState, CloudSyncProvider, ConflictItem,
   CueDirectChatRecord, CustomProviderRecord, DirectApprovalRequest, DirectChatTopic,
   ExternalAgentKind, ExternalAgentRecord, GroupChatRecord, GroupMediaAttachment, GroupMemberRole,
-  GroupReplyStatus, GroupSharedSkill, GroupWorkflowMode, PromptTemplate, ProxyPool, QuotaDetail,
-  SubscriptionNode,
+  GroupOrgTemplate, GroupOrchestrationKind, GroupOrchestrationRequest,
+  GroupOrchestrationRun, GroupOrchestrationRunStatus, GroupOrchestrationStep,
+  GroupOrchestrationStepStatus, GroupReplyStatus, GroupRolePreset, GroupSharedSkill,
+  GroupWorkflowMode, PromptTemplate, ProxyPool, QuotaDetail, SubscriptionNode,
 };
 use serde::Serialize;
 #[cfg(desktop)]
@@ -4273,6 +4275,10 @@ pub struct ManagerSnapshot {
   pub custom_providers: Vec<CustomProviderRecord>,
   #[serde(default)]
   pub prompt_templates: Vec<PromptTemplate>,
+  #[serde(default)]
+  pub role_presets: Vec<GroupRolePreset>,
+  #[serde(default)]
+  pub org_templates: Vec<GroupOrgTemplate>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4542,6 +4548,8 @@ struct InnerState {
   active_relay_drop: Option<crate::sync_bundle::ActiveRelayDrop>,
   pending_open_urls: HashMap<AccountKey, String>,
   protocol_capture_enabled: bool,
+  /// 被用户暂停/终止的协同编排 run id，执行引擎在每个步骤前检查。
+  orchestration_stop: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5037,6 +5045,7 @@ impl SessionManager {
         active_relay_drop: None,
         pending_open_urls: HashMap::new(),
         protocol_capture_enabled: false,
+        orchestration_stop: HashSet::new(),
       }),
     }
   }
@@ -5436,6 +5445,12 @@ impl SessionManager {
       protocol_capture_enabled: locked.protocol_capture_enabled,
       custom_providers: locked.store.custom_providers.clone(),
       prompt_templates: locked.store.prompt_templates.clone(),
+      role_presets: crate::group_orchestration::sanitize_role_presets(
+        locked.store.role_presets.clone(),
+        true,
+      )
+      .unwrap_or_default(),
+      org_templates: locked.store.org_templates.clone(),
     }
   }
 
@@ -9655,6 +9670,7 @@ impl SessionManager {
             media,
             pending_approval: None,
             remote_id: Some(m.id),
+            ..Default::default()
           });
           dirty = true;
         }
@@ -12042,6 +12058,7 @@ impl SessionManager {
         media: user_media,
         pending_approval: None,
         remote_id: None,
+        ..Default::default()
       };
       let assistant_id = Uuid::new_v4().hyphenated().to_string();
       let assistant_msg = GroupChatMessage {
@@ -12060,6 +12077,7 @@ impl SessionManager {
         media: Vec::new(),
         pending_approval: None,
         remote_id: None,
+        ..Default::default()
       };
 
       let pos = locked
@@ -20637,6 +20655,9 @@ impl SessionManager {
     }
     if let Some(role_entry) = group.member_roles.iter().find(|r| &r.member == member) {
       role_entry.role.hash(&mut hasher);
+      role_entry.title.hash(&mut hasher);
+      role_entry.duty.hash(&mut hasher);
+      role_entry.layer.as_str().hash(&mut hasher);
     }
     hasher.finish()
   }
@@ -20708,6 +20729,7 @@ impl SessionManager {
         workflow_mode: GroupWorkflowMode::Parallel,
         max_relay_hops: 2,
         thread_bindings: Vec::new(),
+        orchestration: None,
       };
       let new_id = record.id.clone();
       locked.store.group_chats.push(record);
@@ -20851,13 +20873,15 @@ impl SessionManager {
         uuid,
       };
       let role_str: String = mr.role.trim().chars().take(120).collect();
+      let role_title: String = mr.title.trim().chars().take(40).collect();
+      let role_duty: String = mr.duty.trim().chars().take(600).collect();
       let cue_agent_uid = mr
         .cue_agent_uid
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-      if (role_str.is_empty() && cue_agent_uid.is_none())
+      if (role_str.is_empty() && cue_agent_uid.is_none() && role_title.is_empty())
         || !members.contains(&key)
         || clean_roles.iter().any(|existing| existing.member == key)
       {
@@ -20867,6 +20891,9 @@ impl SessionManager {
         member: key,
         role: role_str,
         cue_agent_uid,
+        title: role_title,
+        duty: role_duty,
+        layer: mr.layer,
       });
     }
 
@@ -21237,6 +21264,967 @@ impl SessionManager {
     })
   }
 
+  // ================= 多 AI 协同编排（v0.5.2） =================
+
+  pub async fn save_group_role_presets(
+    &self,
+    presets: Vec<GroupRolePreset>,
+  ) -> Result<ManagerSnapshot, String> {
+    let clean = crate::group_orchestration::sanitize_role_presets(presets, true)?;
+    let mut locked = self.inner.lock().await;
+    let prev = std::mem::replace(&mut locked.store.role_presets, clean);
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store.role_presets = prev;
+      return Err(err);
+    }
+    self.mark_store_dirty();
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  pub async fn save_group_org_templates(
+    &self,
+    templates: Vec<GroupOrgTemplate>,
+  ) -> Result<ManagerSnapshot, String> {
+    let clean = crate::group_orchestration::sanitize_org_templates(templates)?;
+    let mut locked = self.inner.lock().await;
+    let prev = std::mem::replace(&mut locked.store.org_templates, clean);
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store.org_templates = prev;
+      return Err(err);
+    }
+    self.mark_store_dirty();
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  /// 并行对比：把某条 AI 回复采纳为该轮结论。
+  pub async fn adopt_group_message(
+    &self,
+    group_id: String,
+    msg_id: String,
+  ) -> Result<ManagerSnapshot, String> {
+    let mut locked = self.inner.lock().await;
+    let idx = locked
+      .store
+      .group_chats
+      .iter()
+      .position(|g| g.id == group_id)
+      .ok_or_else(|| "未找到对应的群聊".to_string())?;
+    let prev_messages = locked.store.group_chats[idx].messages.clone();
+    let prev_run = locked.store.group_chats[idx].orchestration.clone();
+    let target_content = {
+      let group = &locked.store.group_chats[idx];
+      let target = group
+        .messages
+        .iter()
+        .find(|m| m.id == msg_id && m.role == "assistant")
+        .ok_or_else(|| "未找到可采纳的回复".to_string())?;
+      if target.status != GroupReplyStatus::Done || target.content.trim().is_empty() {
+        return Err("该回复尚未完成，无法采纳".to_string());
+      }
+      target.content.clone()
+    };
+    let already_adopted = locked.store.group_chats[idx]
+      .messages
+      .iter()
+      .any(|m| m.id == msg_id && m.adopted);
+    for msg in locked.store.group_chats[idx].messages.iter_mut() {
+      if msg.role == "assistant" {
+        let next = !already_adopted && msg.id == msg_id;
+        if msg.adopted != next {
+          msg.adopted = next;
+        }
+      }
+    }
+    if let Some(run) = locked.store.group_chats[idx].orchestration.as_mut() {
+      if run.steps.iter().any(|s| s.message_id == msg_id) {
+        run.conclusion = if already_adopted {
+          String::new()
+        } else {
+          target_content
+        };
+      }
+    }
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store.group_chats[idx].messages = prev_messages;
+      locked.store.group_chats[idx].orchestration = prev_run;
+      return Err(err);
+    }
+    self.mark_store_dirty();
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  fn circled_step_index(idx: usize) -> String {
+    const NUMS: [&str; 12] = [
+      "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑪", "⑫",
+    ];
+    NUMS.get(idx).copied().unwrap_or("•").to_string()
+  }
+
+  pub async fn start_group_orchestration(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: String,
+    request: GroupOrchestrationRequest,
+  ) -> Result<ManagerSnapshot, String> {
+    let prompt = request.prompt.trim().to_string();
+    if prompt.is_empty() {
+      return Err("请先输入本场协同的任务目标".to_string());
+    }
+    if prompt.chars().count() > 4000 {
+      return Err("任务目标不能超过 4000 字".to_string());
+    }
+    let kind = request.kind;
+    let max_steps = match kind {
+      GroupOrchestrationKind::CrossReview => 8usize,
+      GroupOrchestrationKind::Pipeline => 6usize,
+    };
+    if request.steps.len() < 2 {
+      return Err("至少需要 2 个协同步骤（含汇总/决策岗位）".to_string());
+    }
+    if request.steps.len() > max_steps {
+      return Err(format!("最多支持 {max_steps} 个协同步骤"));
+    }
+
+    let (snap, run_id) = {
+      let mut locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        return Err("存在 UUID 归属冲突，请先处理冲突后再发起协同".to_string());
+      }
+      let g_idx = locked
+        .store
+        .group_chats
+        .iter()
+        .position(|g| g.id == group_id)
+        .ok_or_else(|| "未找到对应的群聊".to_string())?;
+      if locked.store.group_chats[g_idx]
+        .orchestration
+        .as_ref()
+        .is_some_and(|run| match run.status {
+          GroupOrchestrationRunStatus::Running => true,
+          _ => false,
+        })
+      {
+        return Err("已有协同流程正在执行，请先暂停或等待完成".to_string());
+      }
+      let eligible = Self::collect_group_eligible_members_locked(&locked, g_idx);
+      if eligible.is_empty() {
+        return Err("没有可用的群聊成员（请检查成员登录或配置状态）".to_string());
+      }
+
+      let ts = now_ms();
+      let user_msg_id = Uuid::new_v4().hyphenated().to_string();
+      let run_id = Uuid::new_v4().hyphenated().to_string();
+      let prev_messages = locked.store.group_chats[g_idx].messages.clone();
+      let prev_run = locked.store.group_chats[g_idx].orchestration.clone();
+
+      let mut steps: Vec<GroupOrchestrationStep> = Vec::with_capacity(request.steps.len());
+      let mut pending_messages: Vec<GroupChatMessage> = Vec::new();
+      for (i, draft) in request.steps.iter().enumerate() {
+        let uuid = normalize_uuid(&draft.member.uuid)
+          .ok_or_else(|| format!("第 {} 步的成员标识非法", i + 1))?;
+        let key = AccountKey {
+          provider_id: draft.member.provider_id.clone(),
+          uuid,
+        };
+        let alias = eligible
+          .iter()
+          .find(|(k, _)| k == &key)
+          .map(|(_, a)| a.clone())
+          .ok_or_else(|| format!("第 {} 步的成员不在本群或当前不可用", i + 1))?;
+        let label: String = if draft.label.trim().is_empty() {
+          format!("第 {} 步", i + 1)
+        } else {
+          draft.label.trim().chars().take(40).collect()
+        };
+        let role_title: String = draft.role_title.trim().chars().take(40).collect();
+        let role_duty: String = draft.role_duty.trim().chars().take(600).collect();
+        let instruction: String = draft.instruction.trim().chars().take(1000).collect();
+        let msg_id = Uuid::new_v4().hyphenated().to_string();
+        let stage_label = if role_title.is_empty() {
+          format!("{} {}", Self::circled_step_index(i), label)
+        } else {
+          format!("{} {} · {}", Self::circled_step_index(i), label, role_title)
+        };
+        pending_messages.push(GroupChatMessage {
+          id: msg_id.clone(),
+          role: "assistant".to_string(),
+          sender: Some(key.clone()),
+          sender_name: alias,
+          content: String::new(),
+          created_at_ms: ts + (i as u64) + 2,
+          status: GroupReplyStatus::Queued,
+          stage_label: Some(stage_label),
+          ..Default::default()
+        });
+        steps.push(GroupOrchestrationStep {
+          id: Uuid::new_v4().hyphenated().to_string(),
+          label,
+          role_title,
+          role_duty,
+          layer: draft.layer,
+          member: key,
+          instruction,
+          message_id: msg_id,
+          status: GroupOrchestrationStepStatus::Pending,
+          output: String::new(),
+          error: None,
+          started_at_ms: None,
+          duration_ms: None,
+        });
+      }
+
+      let judge_step_id = if kind == GroupOrchestrationKind::CrossReview {
+        steps.last().map(|s| s.id.clone())
+      } else {
+        None
+      };
+      let title: String = if request.title.trim().is_empty() {
+        if kind == GroupOrchestrationKind::CrossReview {
+          "多 AI 互评汇总".to_string()
+        } else {
+          "多 AI 接力流水线".to_string()
+        }
+      } else {
+        request.title.trim().chars().take(60).collect()
+      };
+
+      let group = &mut locked.store.group_chats[g_idx];
+      group.messages.push(GroupChatMessage {
+        id: user_msg_id.clone(),
+        role: "user".to_string(),
+        sender: None,
+        sender_name: "我".to_string(),
+        content: prompt.clone(),
+        created_at_ms: ts + 1,
+        status: GroupReplyStatus::Done,
+        ..Default::default()
+      });
+      group.messages.extend(pending_messages);
+      if group.messages.len() > 120 {
+        let protected: HashSet<String> = group
+          .messages
+          .iter()
+          .filter(|m| m.stage_label.is_some())
+          .map(|m| m.id.clone())
+          .collect();
+        let mut excess = group.messages.len() - 120;
+        let mut idx = 0;
+        while excess > 0 && idx < group.messages.len() {
+          if protected.contains(&group.messages[idx].id) {
+            idx += 1;
+            continue;
+          }
+          group.messages.remove(idx);
+          excess -= 1;
+        }
+      }
+      group.orchestration = Some(GroupOrchestrationRun {
+        id: run_id.clone(),
+        kind,
+        title,
+        prompt: prompt.clone(),
+        status: GroupOrchestrationRunStatus::Running,
+        steps,
+        judge_step_id,
+        conclusion: String::new(),
+        user_msg_id,
+        template_name: request.template_name.clone().filter(|s| !s.trim().is_empty()),
+        created_at_ms: ts,
+        updated_at_ms: ts,
+      });
+
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+        locked.store.group_chats[g_idx].messages = prev_messages;
+        locked.store.group_chats[g_idx].orchestration = prev_run;
+        return Err(err);
+      }
+      self.mark_store_dirty();
+      (Self::snapshot_from_locked(&locked), run_id)
+    };
+
+    self.emit_snapshot(app, &snap);
+    self.spawn_group_orchestration(app, group_id, run_id);
+    Ok(snap)
+  }
+
+  fn spawn_group_orchestration(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: String,
+    run_id: String,
+  ) {
+    let mgr = Arc::clone(self);
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+      mgr.run_group_orchestration(app_handle, group_id, run_id).await;
+    });
+  }
+
+  async fn run_group_orchestration(
+    self: Arc<Self>,
+    app: AppHandle,
+    group_id: String,
+    run_id: String,
+  ) {
+    let kind = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.orchestration.as_ref())
+        .filter(|run| run.id == run_id && run.status == GroupOrchestrationRunStatus::Running)
+        .map(|run| run.kind)
+    };
+    let Some(kind) = kind else {
+      return;
+    };
+    match kind {
+      GroupOrchestrationKind::Pipeline => {
+        self.run_pipeline_orchestration(&app, &group_id, &run_id).await
+      }
+      GroupOrchestrationKind::CrossReview => {
+        self.run_cross_review_orchestration(&app, &group_id, &run_id).await
+      }
+    }
+  }
+
+  async fn orchestration_should_stop(&self, run_id: &str) -> bool {
+    let locked = self.inner.lock().await;
+    locked.orchestration_stop.contains(run_id)
+  }
+
+  async fn mutate_orchestration<F>(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    run_id: &str,
+    persist: bool,
+    mutate: F,
+  ) where
+    F: FnOnce(&mut GroupOrchestrationRun),
+  {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if let Some(group) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+        if let Some(run) = group.orchestration.as_mut().filter(|run| run.id == run_id) {
+          mutate(run);
+          run.updated_at_ms = now_ms();
+        }
+      }
+      if persist {
+        let _ = save_store_atomic(&locked.store_path, &locked.store);
+      }
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+  }
+
+  async fn set_orchestration_run_status(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    run_id: &str,
+    status: GroupOrchestrationRunStatus,
+  ) {
+    self
+      .mutate_orchestration(app, group_id, run_id, true, |run| {
+        run.status = status;
+      })
+      .await;
+  }
+
+  async fn run_pipeline_orchestration(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    run_id: &str,
+  ) {
+    loop {
+      if self.orchestration_should_stop(run_id).await {
+        self
+          .set_orchestration_run_status(app, group_id, run_id, GroupOrchestrationRunStatus::Paused)
+          .await;
+        return;
+      }
+      let next = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .group_chats
+          .iter()
+          .find(|g| g.id == group_id)
+          .and_then(|g| g.orchestration.as_ref())
+          .filter(|run| run.id == run_id)
+          .and_then(|run| crate::group_orchestration::first_actionable_step(&run.steps))
+      };
+      let Some(idx) = next else {
+        self.finish_orchestration(app, group_id, run_id).await;
+        return;
+      };
+      let ok = self
+        .execute_orchestration_step(app, group_id, run_id, idx)
+        .await;
+      if !ok {
+        self
+          .set_orchestration_run_status(app, group_id, run_id, GroupOrchestrationRunStatus::Failed)
+          .await;
+        return;
+      }
+    }
+  }
+
+  async fn run_cross_review_orchestration(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    run_id: &str,
+  ) {
+    let (answer_idxs, judge_idx) = {
+      let locked = self.inner.lock().await;
+      let Some(run) = locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.orchestration.as_ref())
+        .filter(|run| run.id == run_id)
+      else {
+        return;
+      };
+      let judge_idx = run
+        .judge_step_id
+        .as_deref()
+        .and_then(|judge| run.steps.iter().position(|s| s.id == judge))
+        .or_else(|| run.steps.len().checked_sub(1));
+      let answer_idxs: Vec<usize> = (0..run.steps.len())
+        .filter(|i| Some(*i) != judge_idx)
+        .filter(|i| {
+          !matches!(
+            run.steps[*i].status,
+            GroupOrchestrationStepStatus::Done | GroupOrchestrationStepStatus::Skipped
+          )
+        })
+        .collect();
+      (answer_idxs, judge_idx)
+    };
+
+    let mut futures = Vec::with_capacity(answer_idxs.len());
+    for idx in answer_idxs {
+      let mgr = Arc::clone(self);
+      let app_handle = app.clone();
+      let gid = group_id.to_string();
+      let rid = run_id.to_string();
+      futures.push(async move {
+        mgr
+          .execute_orchestration_step(&app_handle, &gid, &rid, idx)
+          .await
+      });
+    }
+    let results = futures_util::future::join_all(futures).await;
+    if self.orchestration_should_stop(run_id).await {
+      self
+        .set_orchestration_run_status(app, group_id, run_id, GroupOrchestrationRunStatus::Paused)
+        .await;
+      return;
+    }
+    if results.iter().any(|ok| !ok) {
+      self
+        .set_orchestration_run_status(app, group_id, run_id, GroupOrchestrationRunStatus::Failed)
+        .await;
+      return;
+    }
+    if let Some(idx) = judge_idx {
+      let ok = self
+        .execute_orchestration_step(app, group_id, run_id, idx)
+        .await;
+      if !ok {
+        self
+          .set_orchestration_run_status(app, group_id, run_id, GroupOrchestrationRunStatus::Failed)
+          .await;
+        return;
+      }
+    }
+    self.finish_orchestration(app, group_id, run_id).await;
+  }
+
+  async fn finish_orchestration(&self, app: &AppHandle, group_id: &str, run_id: &str) {
+    self
+      .mutate_orchestration(app, group_id, run_id, true, |run| {
+        if crate::group_orchestration::all_steps_settled(&run.steps) {
+          run.status = GroupOrchestrationRunStatus::Done;
+          if run.conclusion.trim().is_empty() {
+            let last_output = run
+              .steps
+              .iter()
+              .rev()
+              .find(|s| !s.output.trim().is_empty())
+              .map(|s| s.output.clone())
+              .unwrap_or_default();
+            run.conclusion = last_output;
+          }
+        } else {
+          run.status = GroupOrchestrationRunStatus::Failed;
+        }
+      })
+      .await;
+  }
+
+  /// 执行一个协同步骤；成功返回 true。
+  async fn execute_orchestration_step(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    run_id: &str,
+    idx: usize,
+  ) -> bool {
+    let (step, base_prompt, prior, total, is_judge, kind, user_msg_id) = {
+      let locked = self.inner.lock().await;
+      let Some(run) = locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.orchestration.as_ref())
+        .filter(|run| run.id == run_id)
+      else {
+        return false;
+      };
+      let Some(step) = run.steps.get(idx).cloned() else {
+        return false;
+      };
+      if step.status == GroupOrchestrationStepStatus::Done
+        && run.judge_step_id.as_deref() != Some(step.id.as_str())
+      {
+        return true;
+      }
+      let is_judge = run.judge_step_id.as_deref() == Some(step.id.as_str());
+      let prior: Vec<(String, String, String)> = run
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|(i, s)| {
+          *i != idx
+            && s.status == GroupOrchestrationStepStatus::Done
+            && !s.output.trim().is_empty()
+            && match run.kind {
+              GroupOrchestrationKind::Pipeline => *i < idx,
+              GroupOrchestrationKind::CrossReview => is_judge,
+            }
+        })
+        .map(|(_, s)| (s.label.clone(), s.role_title.clone(), s.output.clone()))
+        .collect();
+      (
+        step,
+        run.prompt.clone(),
+        prior,
+        run.steps.len(),
+        is_judge,
+        run.kind,
+        run.user_msg_id.clone(),
+      )
+    };
+
+    let started = now_ms();
+    self
+      .mutate_orchestration(app, group_id, run_id, false, |run| {
+        if let Some(target) = run.steps.get_mut(idx) {
+          target.status = GroupOrchestrationStepStatus::Running;
+          target.started_at_ms = Some(started);
+          target.error = None;
+        }
+      })
+      .await;
+
+    let prompt = match kind {
+      GroupOrchestrationKind::Pipeline => crate::group_orchestration::build_pipeline_step_prompt(
+        &base_prompt,
+        &step.role_title,
+        &step.role_duty,
+        step.layer,
+        &step.instruction,
+        &prior,
+        idx,
+        total,
+      ),
+      GroupOrchestrationKind::CrossReview if is_judge => {
+        crate::group_orchestration::build_cross_review_prompt(
+          &base_prompt,
+          &step.role_title,
+          &step.role_duty,
+          step.layer,
+          &step.instruction,
+          &prior,
+        )
+      }
+      GroupOrchestrationKind::CrossReview => {
+        crate::group_orchestration::build_cross_review_answer_prompt(
+          &base_prompt,
+          &step.role_title,
+          &step.role_duty,
+          step.layer,
+          &step.instruction,
+        )
+      }
+    };
+
+    let _ = self
+      .run_group_member_turn_with_failover(
+        app,
+        group_id,
+        &step.member,
+        &step.message_id,
+        &user_msg_id,
+        &base_prompt,
+        Some(&prompt),
+        None,
+        None,
+        0,
+        None,
+      )
+      .await;
+
+    let duration = now_ms().saturating_sub(started);
+    let (msg_status, msg_error, msg_content, msg_duration) = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.messages.iter().find(|m| m.id == step.message_id).cloned())
+        .map(|m| (m.status, m.error, m.content, m.duration_ms))
+        .unwrap_or((GroupReplyStatus::Error, None, String::new(), None))
+    };
+    let succeeded = matches!(msg_status, GroupReplyStatus::Done) && !msg_content.trim().is_empty();
+    let step_duration = msg_duration.unwrap_or(duration);
+    self
+      .mutate_orchestration(app, group_id, run_id, true, |run| {
+        if let Some(target) = run.steps.get_mut(idx) {
+          target.duration_ms = Some(step_duration);
+          if succeeded {
+            target.status = GroupOrchestrationStepStatus::Done;
+            target.output = msg_content.clone();
+            target.error = None;
+            if run.kind == GroupOrchestrationKind::CrossReview && is_judge {
+              run.conclusion = msg_content.clone();
+            }
+          } else {
+            target.status = GroupOrchestrationStepStatus::Failed;
+            target.error = Some(
+              msg_error
+                .filter(|e| !e.trim().is_empty())
+                .unwrap_or_else(|| "该步骤未完成，可单独重试".to_string()),
+            );
+          }
+        }
+      })
+      .await;
+    succeeded
+  }
+
+  /// 暂停 / 继续 / 单步重试 / 改写中间结果 / 取消 / 清除协同记录。
+  pub async fn group_orchestration_action(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: String,
+    run_id: String,
+    action: String,
+    step_id: Option<String>,
+    output: Option<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let action = action.trim().to_ascii_lowercase();
+    match action.as_str() {
+      "pause" => {
+        {
+          let mut locked = self.inner.lock().await;
+          locked.orchestration_stop.insert(run_id.clone());
+        }
+        self
+          .mutate_orchestration(app, &group_id, &run_id, true, |run| {
+            if matches!(
+              run.status,
+              GroupOrchestrationRunStatus::Running | GroupOrchestrationRunStatus::Paused
+            ) {
+              run.status = GroupOrchestrationRunStatus::Paused;
+            }
+          })
+          .await;
+      }
+      "resume" => {
+        {
+          let mut locked = self.inner.lock().await;
+          locked.orchestration_stop.remove(&run_id);
+        }
+        let resumable = {
+          let locked = self.inner.lock().await;
+          locked
+            .store
+            .group_chats
+            .iter()
+            .find(|g| g.id == group_id)
+            .and_then(|g| g.orchestration.as_ref())
+            .filter(|run| run.id == run_id)
+            .is_some_and(|run| {
+              matches!(
+                run.status,
+                GroupOrchestrationRunStatus::Paused | GroupOrchestrationRunStatus::Failed
+              )
+            })
+        };
+        if !resumable {
+          return Err("当前协同记录不可继续（可能已完成或已取消）".to_string());
+        }
+        {
+          let locked = self.inner.lock().await;
+          let still_running = locked
+            .store
+            .group_chats
+            .iter()
+            .find(|g| g.id == group_id)
+            .and_then(|g| g.orchestration.as_ref())
+            .filter(|run| run.id == run_id)
+            .is_some_and(|run| {
+              run.steps.iter().any(|s| {
+                matches!(
+                  s.status,
+                  GroupOrchestrationStepStatus::Running | GroupOrchestrationStepStatus::Waiting
+                )
+              })
+            });
+          if still_running {
+            return Err("仍有步骤在执行，请等它完成后再点继续".to_string());
+          }
+        }
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          if let Some(group) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+            if let Some(run) = group.orchestration.as_mut().filter(|run| run.id == run_id) {
+              run.status = GroupOrchestrationRunStatus::Running;
+              for step in run.steps.iter_mut() {
+                if step.status == GroupOrchestrationStepStatus::Failed {
+                  step.status = GroupOrchestrationStepStatus::Pending;
+                }
+              }
+              run.updated_at_ms = now_ms();
+            }
+          }
+          let _ = save_store_atomic(&locked.store_path, &locked.store);
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+        self.spawn_group_orchestration(app, group_id.clone(), run_id.clone());
+      }
+      "retry_step" => {
+        let step_id = step_id
+          .map(|s| s.trim().to_string())
+          .filter(|s| !s.is_empty())
+          .ok_or_else(|| "缺少要重试的步骤标识".to_string())?;
+        let msg_id = {
+          let mut locked = self.inner.lock().await;
+          locked.orchestration_stop.remove(&run_id);
+          let g_idx = locked
+            .store
+            .group_chats
+            .iter()
+            .position(|g| g.id == group_id)
+            .ok_or_else(|| "未找到对应的群聊".to_string())?;
+          let (msg_id, status) = {
+            let run = locked.store.group_chats[g_idx]
+              .orchestration
+              .as_ref()
+              .filter(|run| run.id == run_id)
+              .ok_or_else(|| "未找到对应的协同记录".to_string())?;
+            let step = run
+              .steps
+              .iter()
+              .find(|s| s.id == step_id)
+              .ok_or_else(|| "未找到对应的协同步骤".to_string())?;
+            (step.message_id.clone(), step.status)
+          };
+          if matches!(
+            status,
+            GroupOrchestrationStepStatus::Running | GroupOrchestrationStepStatus::Waiting
+          ) {
+            return Err("该步骤正在执行，请稍后再重试".to_string());
+          }
+          if let Some(msg) = locked.store.group_chats[g_idx]
+            .messages
+            .iter_mut()
+            .find(|m| m.id == msg_id)
+          {
+            msg.status = GroupReplyStatus::Queued;
+            msg.content.clear();
+            msg.error = None;
+            msg.duration_ms = None;
+            msg.started_at_ms = None;
+          }
+          let run = locked.store.group_chats[g_idx]
+            .orchestration
+            .as_mut()
+            .filter(|run| run.id == run_id)
+            .ok_or_else(|| "未找到对应的协同记录".to_string())?;
+          if let Some(step) = run.steps.iter_mut().find(|s| s.id == step_id) {
+            step.status = GroupOrchestrationStepStatus::Pending;
+            step.output.clear();
+            step.error = None;
+            step.duration_ms = None;
+            step.started_at_ms = None;
+          }
+          if run.kind == GroupOrchestrationKind::CrossReview && run.judge_step_id.as_deref() == Some(step_id.as_str()) {
+            run.conclusion.clear();
+          }
+          run.status = GroupOrchestrationRunStatus::Running;
+          run.updated_at_ms = now_ms();
+          if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+            return Err(err);
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          msg_id
+        };
+        let _ = msg_id;
+        self.spawn_group_orchestration(app, group_id.clone(), run_id.clone());
+      }
+      "update_step_output" => {
+        let step_id = step_id
+          .map(|s| s.trim().to_string())
+          .filter(|s| !s.is_empty())
+          .ok_or_else(|| "缺少要修改的步骤标识".to_string())?;
+        let edited: String = output.unwrap_or_default().trim().chars().take(20_000).collect();
+        if edited.is_empty() {
+          return Err("修改后的内容不能为空".to_string());
+        }
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          locked.orchestration_stop.insert(run_id.clone());
+          let g_idx = locked
+            .store
+            .group_chats
+            .iter()
+            .position(|g| g.id == group_id)
+            .ok_or_else(|| "未找到对应的群聊".to_string())?;
+          let msg_id = {
+            let run = locked.store.group_chats[g_idx]
+              .orchestration
+              .as_ref()
+              .filter(|run| run.id == run_id)
+              .ok_or_else(|| "未找到对应的协同记录".to_string())?;
+            run.steps
+              .iter()
+              .find(|s| s.id == step_id)
+              .map(|s| s.message_id.clone())
+              .ok_or_else(|| "未找到对应的协同步骤".to_string())?
+          };
+          if let Some(msg) = locked.store.group_chats[g_idx]
+            .messages
+            .iter_mut()
+            .find(|m| m.id == msg_id)
+          {
+            msg.content = edited.clone();
+            msg.status = GroupReplyStatus::Done;
+            msg.error = None;
+          }
+          let run = locked.store.group_chats[g_idx]
+            .orchestration
+            .as_mut()
+            .filter(|run| run.id == run_id)
+            .ok_or_else(|| "未找到对应的协同记录".to_string())?;
+          if let Some(step) = run.steps.iter_mut().find(|s| s.id == step_id) {
+            step.output = edited.clone();
+            step.status = GroupOrchestrationStepStatus::Done;
+            step.error = None;
+          }
+          if run.status == GroupOrchestrationRunStatus::Running {
+            run.status = GroupOrchestrationRunStatus::Paused;
+          }
+          run.updated_at_ms = now_ms();
+          if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+            return Err(err);
+          }
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+      }
+      "cancel" => {
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          locked.orchestration_stop.insert(run_id.clone());
+          let g_idx = locked
+            .store
+            .group_chats
+            .iter()
+            .position(|g| g.id == group_id)
+            .ok_or_else(|| "未找到对应的群聊".to_string())?;
+          let mut pending_msg_ids: Vec<String> = Vec::new();
+          {
+            let run = locked.store.group_chats[g_idx]
+              .orchestration
+              .as_mut()
+              .filter(|run| run.id == run_id)
+              .ok_or_else(|| "未找到对应的协同记录".to_string())?;
+            if matches!(
+              run.status,
+              GroupOrchestrationRunStatus::Running | GroupOrchestrationRunStatus::Paused
+            ) {
+              run.status = GroupOrchestrationRunStatus::Cancelled;
+            }
+            for step in run.steps.iter_mut() {
+              if matches!(
+                step.status,
+                GroupOrchestrationStepStatus::Pending | GroupOrchestrationStepStatus::Waiting
+              ) {
+                step.status = GroupOrchestrationStepStatus::Skipped;
+                pending_msg_ids.push(step.message_id.clone());
+              }
+            }
+            run.updated_at_ms = now_ms();
+          }
+          for msg in locked.store.group_chats[g_idx].messages.iter_mut() {
+            if pending_msg_ids.contains(&msg.id) && msg.content.trim().is_empty() {
+              msg.status = GroupReplyStatus::Error;
+              msg.error = Some("协同已取消".to_string());
+            }
+          }
+          if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+            return Err(err);
+          }
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+      }
+      "clear" => {
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          locked.orchestration_stop.insert(run_id.clone());
+          let g_idx = locked
+            .store
+            .group_chats
+            .iter()
+            .position(|g| g.id == group_id)
+            .ok_or_else(|| "未找到对应的群聊".to_string())?;
+          if locked.store.group_chats[g_idx]
+            .orchestration
+            .as_ref()
+            .is_some_and(|run| run.id == run_id)
+          {
+            locked.store.group_chats[g_idx].orchestration = None;
+            if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+              return Err(err);
+            }
+          }
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+      }
+      _ => return Err("未知的协同操作".to_string()),
+    }
+    let locked = self.inner.lock().await;
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
   pub async fn clear_group_messages(
     &self,
     group_id: String,
@@ -21249,8 +22237,10 @@ impl SessionManager {
       .position(|g| g.id == group_id)
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
     let prev = std::mem::take(&mut locked.store.group_chats[idx].messages);
+    let prev_orchestration = locked.store.group_chats[idx].orchestration.take();
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       locked.store.group_chats[idx].messages = prev;
+      locked.store.group_chats[idx].orchestration = prev_orchestration;
       return Err(err);
     }
     #[cfg(desktop)]
@@ -21671,6 +22661,7 @@ impl SessionManager {
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          ..Default::default()
         });
 
         let total_targets = target_accounts.len();
@@ -21704,6 +22695,7 @@ impl SessionManager {
             media: Vec::new(),
             pending_approval: None,
             remote_id: None,
+            ..Default::default()
           });
           jobs.push((offset, member_key, reply_msg_id, stage_label, auto_ch));
         }
@@ -22017,6 +23009,8 @@ impl SessionManager {
         let prev_content = std::mem::take(&mut msg_mut.content);
         let prev_error = msg_mut.error.take();
         msg_mut.status = GroupReplyStatus::Queued;
+        msg_mut.started_at_ms = None;
+        msg_mut.duration_ms = None;
         if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
           let msg_revert = &mut locked.store.group_chats[g_idx].messages[msg_idx];
           msg_revert.status = prev_status;
@@ -22141,6 +23135,7 @@ impl SessionManager {
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          ..Default::default()
         });
 
       let mut jobs: Vec<(AccountKey, String)> = Vec::new();
@@ -22173,6 +23168,7 @@ impl SessionManager {
             media: Vec::new(),
             pending_approval: None,
             remote_id: None,
+            ..Default::default()
           });
         if is_api_member {
           jobs.push((member_key, reply_id));
@@ -22700,6 +23696,28 @@ impl SessionManager {
       let prev_status = m.status;
       let mut changed = prev_status != status;
       m.status = status;
+      let stamp = now_ms();
+      if m.started_at_ms.is_none()
+        && matches!(
+          status,
+          GroupReplyStatus::Sending | GroupReplyStatus::Streaming | GroupReplyStatus::WaitingApproval
+        )
+      {
+        m.started_at_ms = Some(stamp);
+        changed = true;
+      }
+      if m.duration_ms.is_none()
+        && matches!(
+          status,
+          GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+        )
+      {
+        let start = m.started_at_ms.unwrap_or(m.created_at_ms);
+        if stamp >= start {
+          m.duration_ms = Some(stamp - start);
+          changed = true;
+        }
+      }
       if let Some(content) = content_opt {
         if m.content != content {
           m.content = content;
@@ -23321,9 +24339,25 @@ impl SessionManager {
     };
 
     let member_role_rec = group.member_roles.iter().find(|r| &r.member == member_key);
-    let my_role = member_role_rec
-      .map(|r| r.role.trim())
-      .filter(|r| !r.is_empty());
+    let my_role_title = member_role_rec
+      .map(|r| {
+        if r.title.trim().is_empty() {
+          r.role.trim().to_string()
+        } else {
+          r.title.trim().to_string()
+        }
+      })
+      .unwrap_or_default();
+    let my_role_block: Option<String> = member_role_rec
+      .map(|r| {
+        crate::group_orchestration::role_block(
+          &my_role_title,
+          if r.duty.trim().is_empty() { r.role.trim() } else { r.duty.trim() },
+          r.layer,
+        )
+      })
+      .filter(|block| !block.is_empty());
+    let my_role = my_role_block.as_deref();
     let cue_agent_role_prompt = if member_key.provider_id.is_cue() {
       member_role_rec
         .and_then(|r| r.cue_agent_uid.as_deref())
@@ -23371,7 +24405,7 @@ impl SessionManager {
       let mut sys_sections: Vec<String> = Vec::new();
       if needs_full_sync {
         if let Some(role) = my_role {
-          sys_sections.push(format!("请侧重从「{role}」视角回答。"));
+          sys_sections.push(format!("{}\n请严格按该岗位视角回答。", role));
         }
         if let Some(ref cue_rp) = cue_agent_role_prompt {
           sys_sections.push(format!("[角色设定]\n{cue_rp}"));
@@ -23457,9 +24491,7 @@ impl SessionManager {
     let mut sys_sections: Vec<String> = Vec::new();
     if needs_full_sync {
       if let Some(role) = my_role {
-        sys_sections.push(format!(
-          "[回答视角偏好]\n请重点从「{role}」视角进行分析与解答。"
-        ));
+        sys_sections.push(format!("{}\n请严格按该岗位视角进行分析与解答。", role));
       }
       if let Some(ref cue_rp) = cue_agent_role_prompt {
         sys_sections.push(format!("[角色设定]\n{cue_rp}"));
@@ -25364,6 +26396,7 @@ impl SessionManager {
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          ..Default::default()
         });
         spawned.push((target_key, reply_msg_id, relay_prompt.clone(), next_visited.clone()));
       }
@@ -25473,6 +26506,8 @@ mod tests {
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      role_presets: Vec::new(),
+      org_templates: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -25567,6 +26602,8 @@ mod tests {
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      role_presets: Vec::new(),
+      org_templates: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -25720,6 +26757,7 @@ mod tests {
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
       thread_bindings: Vec::new(),
+      orchestration: None,
       messages: vec![
         GroupChatMessage {
           id: "msg-old-removed".to_string(),
@@ -25737,6 +26775,7 @@ mod tests {
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          ..Default::default()
         },
         GroupChatMessage {
           id: "msg-u-1".to_string(),
@@ -25754,6 +26793,7 @@ mod tests {
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          ..Default::default()
         },
         GroupChatMessage {
           id: "msg-a-1".to_string(),
@@ -25771,6 +26811,7 @@ mod tests {
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          ..Default::default()
         },
         GroupChatMessage {
           id: "msg-a-2".to_string(),
@@ -25788,6 +26829,7 @@ mod tests {
           media: Vec::new(),
           pending_approval: None,
           remote_id: None,
+          ..Default::default()
         },
       ],
     };
@@ -25803,6 +26845,8 @@ mod tests {
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      role_presets: Vec::new(),
+      org_templates: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -26024,6 +27068,7 @@ mod tests {
           thread_url: "https://muse.ai/c/bound-1".to_string(),
           updated_at_ms: 1,
         }],
+        orchestration: None,
       });
     }
 
@@ -26180,6 +27225,7 @@ mod tests {
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
       thread_bindings: Vec::new(),
+      orchestration: None,
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -26305,6 +27351,7 @@ mod tests {
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
       thread_bindings: Vec::new(),
+      orchestration: None,
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -26432,12 +27479,15 @@ mod tests {
         workflow_mode: GroupWorkflowMode::Parallel,
         max_relay_hops: 2,
         thread_bindings: vec![],
+        orchestration: None,
       }],
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      role_presets: Vec::new(),
+      org_templates: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -26577,6 +27627,8 @@ mod tests {
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      role_presets: Vec::new(),
+      org_templates: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -26785,6 +27837,8 @@ mod tests {
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
+      role_presets: Vec::new(),
+      org_templates: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();

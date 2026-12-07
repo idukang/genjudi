@@ -413,6 +413,26 @@ pub struct GroupSharedSkill {
   pub enabled: bool,
 }
 
+/// 组织层级：执行层 → 审核/质检层 → 决策汇总层。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupOrgLayer {
+  #[default]
+  Exec,
+  Review,
+  Lead,
+}
+
+impl GroupOrgLayer {
+  pub fn as_str(&self) -> &'static str {
+    match self {
+      GroupOrgLayer::Exec => "exec",
+      GroupOrgLayer::Review => "review",
+      GroupOrgLayer::Lead => "lead",
+    }
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupMemberRole {
@@ -421,6 +441,61 @@ pub struct GroupMemberRole {
   pub role: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub cue_agent_uid: Option<String>,
+  /// 公司构架式岗位（如「产品经理」），为空时回退到 role 作为岗位名。
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub title: String,
+  /// 该岗位的职责说明，会注入给对应 AI 的系统提示。
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub duty: String,
+  /// 所属层级，用于协同视图按「执行 → 审核 → 决策」分层展示。
+  #[serde(default)]
+  pub layer: GroupOrgLayer,
+}
+
+/// 可复用的公司岗位预设（保存在本地配置，可跨群聊复用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupRolePreset {
+  pub id: String,
+  pub title: String,
+  #[serde(default)]
+  pub duty: String,
+  #[serde(default)]
+  pub layer: GroupOrgLayer,
+}
+
+/// 组织模板中的一步：岗位 + 步骤指令（可带已绑定的成员）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupOrgTemplateStep {
+  #[serde(default)]
+  pub label: String,
+  #[serde(default)]
+  pub role_title: String,
+  #[serde(default)]
+  pub role_duty: String,
+  #[serde(default)]
+  pub layer: GroupOrgLayer,
+  #[serde(default)]
+  pub instruction: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub member: Option<AccountKey>,
+}
+
+/// 用户保存的「AI 公司团队」协同模板。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupOrgTemplate {
+  pub id: String,
+  pub name: String,
+  #[serde(default)]
+  pub description: String,
+  #[serde(default)]
+  pub kind: GroupOrchestrationKind,
+  #[serde(default)]
+  pub steps: Vec<GroupOrgTemplateStep>,
+  #[serde(default)]
+  pub created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -430,6 +505,127 @@ pub enum GroupWorkflowMode {
   Parallel,
   Review,
   A2aRelay,
+  Pipeline,
+  CrossReview,
+}
+
+/// 协同编排类型：接力流水线 / 互评汇总。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupOrchestrationKind {
+  #[default]
+  Pipeline,
+  CrossReview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupOrchestrationRunStatus {
+  #[default]
+  Running,
+  Paused,
+  Done,
+  Failed,
+  Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupOrchestrationStepStatus {
+  #[default]
+  Pending,
+  Running,
+  Waiting, // 互评汇总中等待同层其他成员
+  Done,
+  Failed,
+  Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupOrchestrationStep {
+  pub id: String,
+  #[serde(default)]
+  pub label: String,
+  #[serde(default)]
+  pub role_title: String,
+  #[serde(default)]
+  pub role_duty: String,
+  #[serde(default)]
+  pub layer: GroupOrgLayer,
+  pub member: AccountKey,
+  #[serde(default)]
+  pub instruction: String,
+  #[serde(default)]
+  pub message_id: String,
+  #[serde(default)]
+  pub status: GroupOrchestrationStepStatus,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub output: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub error: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub started_at_ms: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupOrchestrationRun {
+  pub id: String,
+  pub kind: GroupOrchestrationKind,
+  #[serde(default)]
+  pub title: String,
+  #[serde(default)]
+  pub prompt: String,
+  #[serde(default)]
+  pub status: GroupOrchestrationRunStatus,
+  #[serde(default)]
+  pub steps: Vec<GroupOrchestrationStep>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub judge_step_id: Option<String>,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub conclusion: String,
+  #[serde(default)]
+  pub user_msg_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub template_name: Option<String>,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+}
+
+/// 前端发起的协同编排请求。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupOrchestrationRequest {
+  #[serde(default)]
+  pub kind: GroupOrchestrationKind,
+  #[serde(default)]
+  pub title: String,
+  pub prompt: String,
+  #[serde(default)]
+  pub steps: Vec<GroupOrchestrationStepDraft>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub template_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupOrchestrationStepDraft {
+  #[serde(default)]
+  pub label: String,
+  #[serde(default)]
+  pub role_title: String,
+  #[serde(default)]
+  pub role_duty: String,
+  #[serde(default)]
+  pub layer: GroupOrgLayer,
+  pub member: AccountKey,
+  #[serde(default)]
+  pub instruction: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -522,7 +718,7 @@ pub struct DirectApprovalRequest {
   pub options: Vec<DirectApprovalOption>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatMessage {
   pub id: String,
@@ -553,6 +749,13 @@ pub struct GroupChatMessage {
   pub pending_approval: Option<DirectApprovalRequest>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub remote_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub started_at_ms: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub duration_ms: Option<u64>,
+  /// 并行对比中被用户采纳为该轮结论的回复。
+  #[serde(default)]
+  pub adopted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,6 +781,8 @@ pub struct GroupChatRecord {
   pub max_relay_hops: u8,
   #[serde(default)]
   pub thread_bindings: Vec<GroupThreadBinding>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub orchestration: Option<GroupOrchestrationRun>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -685,6 +890,10 @@ pub struct AccountsStoreFile {
   #[serde(default = "default_prompt_templates")]
   pub prompt_templates: Vec<PromptTemplate>,
   #[serde(default)]
+  pub role_presets: Vec<GroupRolePreset>,
+  #[serde(default)]
+  pub org_templates: Vec<GroupOrgTemplate>,
+  #[serde(default)]
   pub settings: AppSettings,
 }
 
@@ -701,6 +910,8 @@ impl Default for AccountsStoreFile {
       cue_direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
       prompt_templates: default_prompt_templates(),
+      role_presets: Vec::new(),
+      org_templates: Vec::new(),
       settings: AppSettings::default(),
     }
   }
@@ -1519,6 +1730,19 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .get("pendingApproval")
             .or_else(|| msg_obj.get("pending_approval"))
             .and_then(|v| serde_json::from_value::<DirectApprovalRequest>(v.clone()).ok());
+          let started_at_ms = msg_obj
+            .get("startedAtMs")
+            .or_else(|| msg_obj.get("started_at_ms"))
+            .and_then(|v| v.as_u64());
+          let duration_ms = msg_obj
+            .get("durationMs")
+            .or_else(|| msg_obj.get("duration_ms"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v.min(86_400_000));
+          let adopted = msg_obj
+            .get("adopted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
           let status = if status == GroupReplyStatus::WaitingApproval && pending_approval.is_none() {
             dirty = true;
             error.get_or_insert_with(|| "上次授权请求状态不完整".to_string());
@@ -1542,6 +1766,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             media: Vec::new(),
             pending_approval,
             remote_id: None,
+            started_at_ms,
+            duration_ms,
+            adopted,
           });
         }
       }
@@ -1648,6 +1875,20 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .and_then(|v| v.as_str())
             .map(|s| s.trim().chars().take(120).collect())
             .unwrap_or_default();
+          let role_title: String = r_obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().chars().take(40).collect())
+            .unwrap_or_default();
+          let role_duty: String = r_obj
+            .get("duty")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().chars().take(600).collect())
+            .unwrap_or_default();
+          let role_layer = r_obj
+            .get("layer")
+            .and_then(|v| serde_json::from_value::<GroupOrgLayer>(v.clone()).ok())
+            .unwrap_or_default();
           let cue_agent_uid = r_obj
             .get("cueAgentUid")
             .or_else(|| r_obj.get("cue_agent_uid"))
@@ -1655,11 +1896,18 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-          if !role_str.is_empty() || cue_agent_uid.is_some() {
+          if !role_str.is_empty()
+            || cue_agent_uid.is_some()
+            || !role_title.is_empty()
+            || !role_duty.is_empty()
+          {
             member_roles.push(GroupMemberRole {
               member: m_key,
               role: role_str,
               cue_agent_uid,
+              title: role_title,
+              duty: role_duty,
+              layer: role_layer,
             });
           }
         }
@@ -1721,6 +1969,57 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         }
       }
 
+      let mut orchestration: Option<GroupOrchestrationRun> = item_obj
+        .get("orchestration")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<GroupOrchestrationRun>(v.clone()).ok());
+      if let Some(run) = orchestration.as_mut() {
+        let member_set: HashSet<(ProviderId, String)> = members
+          .iter()
+          .map(|m| (m.provider_id.clone(), m.uuid.clone()))
+          .collect();
+        let msg_ids: HashSet<&str> = messages.iter().map(|m| m.id.as_str()).collect();
+        let mut valid = !run.steps.is_empty()
+          && run.steps.len() <= 12
+          && run
+            .steps
+            .iter()
+            .all(|s| member_set.contains(&(s.member.provider_id.clone(), s.member.uuid.clone())));
+        if valid {
+          for step in run.steps.iter_mut() {
+            step.label = step.label.trim().chars().take(40).collect();
+            step.role_title = step.role_title.trim().chars().take(40).collect();
+            step.role_duty = step.role_duty.trim().chars().take(600).collect();
+            step.instruction = step.instruction.trim().chars().take(1000).collect();
+            step.output = step.output.chars().take(20_000).collect();
+            if step.message_id.is_empty() || !msg_ids.contains(step.message_id.as_str()) {
+              valid = false;
+              break;
+            }
+            match step.status {
+              GroupOrchestrationStepStatus::Running | GroupOrchestrationStepStatus::Waiting => {
+                step.status = GroupOrchestrationStepStatus::Failed;
+                step.error.get_or_insert_with(|| "上次应用退出时未完成该步".to_string());
+                dirty = true;
+              }
+              _ => {}
+            }
+          }
+        }
+        if !valid {
+          dirty = true;
+          orchestration = None;
+        } else {
+          run.prompt = run.prompt.chars().take(4000).collect();
+          run.title = run.title.trim().chars().take(60).collect();
+          run.conclusion = run.conclusion.chars().take(20_000).collect();
+          if run.status == GroupOrchestrationRunStatus::Running {
+            run.status = GroupOrchestrationRunStatus::Paused;
+            dirty = true;
+          }
+        }
+      }
+
       if let Some(mm) = item_obj
         .get("memberModels")
         .or_else(|| item_obj.get("member_models"))
@@ -1742,6 +2041,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         workflow_mode,
         max_relay_hops,
         thread_bindings,
+        orchestration,
       });
     }
   }
@@ -1829,6 +2129,20 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     .and_then(|v| serde_json::from_value::<Vec<PromptTemplate>>(v.clone()).ok())
     .unwrap_or_else(default_prompt_templates);
 
+  let role_presets = root
+    .get("rolePresets")
+    .or_else(|| root.get("role_presets"))
+    .and_then(|v| serde_json::from_value::<Vec<GroupRolePreset>>(v.clone()).ok())
+    .map(|presets| crate::group_orchestration::sanitize_role_presets(presets, true).unwrap_or_default())
+    .unwrap_or_else(|| crate::group_orchestration::sanitize_role_presets(Vec::new(), true).unwrap_or_default());
+
+  let org_templates = root
+    .get("orgTemplates")
+    .or_else(|| root.get("org_templates"))
+    .and_then(|v| serde_json::from_value::<Vec<GroupOrgTemplate>>(v.clone()).ok())
+    .map(|templates| crate::group_orchestration::sanitize_org_templates(templates).unwrap_or_default())
+    .unwrap_or_default();
+
   Ok((
     AccountsStoreFile {
       version: STORE_VERSION,
@@ -1841,6 +2155,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       proxy_pools,
       custom_providers,
       prompt_templates,
+      role_presets,
+      org_templates,
       settings,
     },
     dirty,
