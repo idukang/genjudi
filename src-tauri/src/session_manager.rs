@@ -6357,7 +6357,7 @@ impl SessionManager {
         created_at_ms: now_ms(),
       });
       locked.active_group_id = None;
-      locked.selected_provider_id = pid;
+      locked.selected_provider_id = pid.clone();
       #[cfg(desktop)]
       self.hide_foreground_slot(app, next_seq, &mut locked).await;
       save_store_atomic(&locked.store_path, &locked.store)?;
