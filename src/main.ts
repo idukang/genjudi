@@ -4602,8 +4602,15 @@ function formatGroupPickerHint(
 }
 
 function orchestrationMemberPool(state: ManagerSnapshot, group: GroupChatRecord): AccountKey[] {
-  const available = group.members.filter((m) => !resolveMemberMeta(state, m).loggedOut);
-  return available.length > 0 ? available : group.members;
+  const mobile = isMobilePlatform(state.platform);
+  const available = group.members.filter((m) => {
+    const meta = resolveMemberMeta(state, m);
+    if (mobile && !meta.isExternal) return false;
+    return !meta.loggedOut;
+  });
+  if (available.length > 0) return available;
+  if (mobile) return group.members.filter((m) => resolveMemberMeta(state, m).isExternal);
+  return group.members;
 }
 
 function applyOrgTemplateToSteps(
@@ -4612,6 +4619,17 @@ function applyOrgTemplateToSteps(
   template: GroupOrgTemplate
 ): Array<GroupOrchestrationStepDraft & { key: string }> {
   const pool = orchestrationMemberPool(state, group);
+  if (pool.length === 0) {
+    return template.steps.map((step, idx) => ({
+      key: `draft-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      label: step.label,
+      roleTitle: step.roleTitle,
+      roleDuty: step.roleDuty,
+      layer: step.layer,
+      member: group.members[0],
+      instruction: step.instruction,
+    }));
+  }
   const used: AccountKey[] = [];
   const pickMember = (roleTitle: string, idx: number): AccountKey => {
     const roleMatch = pool.find(
