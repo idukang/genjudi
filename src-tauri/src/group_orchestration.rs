@@ -3,10 +3,17 @@
 //! 该模块不依赖 Tauri 运行时，便于单元测试；实际的成员调用与会话调度在
 //! `session_manager.rs` 中完成。
 
+use crate::risk_gate::{self, RiskAssessment};
 use crate::storage::{
-  GroupOrgLayer, GroupOrgTemplate, GroupOrgTemplateStep, GroupOrchestrationStep,
-  GroupOrchestrationStepStatus, GroupRolePreset,
+  CompletedSensitiveStep, GroupOrgLayer, GroupOrgTemplate, GroupOrgTemplateStep,
+  GroupOrchestrationRun, GroupOrchestrationStep, GroupOrchestrationStepStatus, GroupRolePreset,
+  StepConfirmation,
 };
+
+/// 同一错误连续出现多少次即判定为卡死循环。
+pub const MAX_IDENTICAL_FAILURES: u32 = 3;
+/// 单轮最多保留多少条敏感动作记录（去重后）。
+pub const MAX_SENSITIVE_RECORDS: usize = 24;
 
 /// 单段上下文的字符上限，避免把超长前序输出整段塞进下一步。
 pub const PRIOR_OUTPUT_CHAR_LIMIT: usize = 12_000;
@@ -337,6 +344,186 @@ pub fn first_actionable_step(steps: &[GroupOrchestrationStep]) -> Option<usize> 
   })
 }
 
+/// FNV-1a 64 位哈希，输出 16 位十六进制串；只用于本地比对，不是安全哈希。
+pub fn fnv1a_hex(parts: &[&str]) -> String {
+  let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+  for part in parts {
+    for byte in part.as_bytes() {
+      hash ^= u64::from(*byte);
+      hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+  }
+  format!("{hash:016x}")
+}
+
+/// 步骤指纹：同一成员 + 同一岗位 + 同一指令视为同一个「敏感动作」。
+pub fn step_fingerprint(step: &GroupOrchestrationStep) -> String {
+  fnv1a_hex(&[
+    step.member.provider_id.as_str(),
+    step.member.uuid.as_str(),
+    step.role_title.as_str(),
+    step.label.as_str(),
+    step.instruction.as_str(),
+  ])
+}
+
+/// 判定一个步骤的风险等级（看显示名、岗位与指令）。
+pub fn assess_step_risk(step: &GroupOrchestrationStep) -> RiskAssessment {
+  risk_gate::classify_all(&[
+    step.label.as_str(),
+    step.role_title.as_str(),
+    step.role_duty.as_str(),
+    step.instruction.as_str(),
+  ])
+}
+
+/// 把风险分级写入步骤；资金 / 删除类步骤要求逐次确认。
+///
+/// 只在尚未确认过时改成 `Required`，保留用户已经点过的确认结果。
+pub fn enrich_step_risk(step: &mut GroupOrchestrationStep) {
+  let assessment = assess_step_risk(step);
+  step.risk_level = assessment.level;
+  step.risk_terms = assessment.terms;
+  if assessment.level.is_high_risk() && step.confirmation == StepConfirmation::NotRequired {
+    step.confirmation = StepConfirmation::Required;
+  }
+}
+
+/// 检查预算；超限时返回停机代码与说明。
+pub fn budget_halt(run: &GroupOrchestrationRun, next_chars: usize) -> Option<(&'static str, String)> {
+  let budget = &run.budget;
+  if budget.max_step_runs > 0 && budget.step_runs >= budget.max_step_runs {
+    return Some((
+      "budget_steps",
+      format!(
+        "已执行 {} 次（单轮上限 {} 次）",
+        budget.step_runs, budget.max_step_runs
+      ),
+    ));
+  }
+  if budget.max_total_chars > 0 {
+    let next_total = budget
+      .total_chars
+      .saturating_add(u32::try_from(next_chars).unwrap_or(u32::MAX));
+    if next_total > budget.max_total_chars {
+      return Some((
+        "budget_chars",
+        format!(
+          "累计输入 {} / 上限 {} 字",
+          budget.total_chars, budget.max_total_chars
+        ),
+      ));
+    }
+  }
+  None
+}
+
+/// 记一次执行消耗。
+pub fn consume_budget(run: &mut GroupOrchestrationRun, chars: usize) {
+  run.budget.step_runs = run.budget.step_runs.saturating_add(1);
+  let chars = u32::try_from(chars).unwrap_or(u32::MAX);
+  run.budget.total_chars = run.budget.total_chars.saturating_add(chars);
+}
+
+/// 记录一次执行结果；连续同样失败达到阈值时返回停机代码与说明。
+pub fn record_step_result(
+  run: &mut GroupOrchestrationRun,
+  idx: usize,
+  success: bool,
+  error: &str,
+) -> Option<(&'static str, String)> {
+  let Some(step) = run.steps.get_mut(idx) else {
+    return None;
+  };
+  if success {
+    step.failure_fingerprint = None;
+    step.failure_streak = 0;
+    return None;
+  }
+  let fp = fnv1a_hex(&[error.trim()]);
+  if step.failure_fingerprint.as_deref() == Some(fp.as_str()) {
+    step.failure_streak = step.failure_streak.saturating_add(1);
+  } else {
+    step.failure_fingerprint = Some(fp);
+    step.failure_streak = 1;
+  }
+  if step.failure_streak >= MAX_IDENTICAL_FAILURES {
+    return Some((
+      "stuck_loop",
+      format!(
+        "「{}」连续 {} 次相同失败，已停止自动重试",
+        step.label, step.failure_streak
+      ),
+    ));
+  }
+  None
+}
+
+/// 本轮是否已经成功执行过同一个敏感动作。
+pub fn completed_sensitive_record<'a>(
+  run: &'a GroupOrchestrationRun,
+  step: &GroupOrchestrationStep,
+) -> Option<&'a CompletedSensitiveStep> {
+  if !step.risk_level.requires_confirmation() {
+    return None;
+  }
+  let fp = step_fingerprint(step);
+  run
+    .completed_sensitive_steps
+    .iter()
+    .find(|r| r.fingerprint == fp)
+}
+
+/// 成功执行后把敏感动作记入本轮，重复指纹只保留最新一条。
+pub fn remember_sensitive_step(
+  run: &mut GroupOrchestrationRun,
+  step: &GroupOrchestrationStep,
+  at_ms: u64,
+) {
+  if !step.risk_level.requires_confirmation() {
+    return;
+  }
+  let fp = step_fingerprint(step);
+  run.completed_sensitive_steps.retain(|r| r.fingerprint != fp);
+  run.completed_sensitive_steps.push(CompletedSensitiveStep {
+    step_id: step.id.clone(),
+    fingerprint: fp,
+    level: step.risk_level,
+    label: step.label.clone(),
+    at_ms,
+  });
+  if run.completed_sensitive_steps.len() > MAX_SENSITIVE_RECORDS {
+    let excess = run.completed_sensitive_steps.len() - MAX_SENSITIVE_RECORDS;
+    run.completed_sensitive_steps.drain(0..excess);
+  }
+}
+
+/// 执行前检查：高风险步骤是否还缺用户确认，或敏感动作是否会被静默重放。
+///
+/// 返回 `Some(说明)` 时不得执行，调用方应把本步标记为等待确认并暂停整轮。
+pub fn confirmation_blocker(run: &GroupOrchestrationRun, step: &GroupOrchestrationStep) -> Option<String> {
+  if step.confirmation == StepConfirmation::Required {
+    return Some(format!(
+      "「{}」属于{}操作，需要你逐次确认后才会执行。",
+      step.label,
+      step.risk_level.label_zh()
+    ));
+  }
+  if step.confirmation == StepConfirmation::Confirmed {
+    return None;
+  }
+  if let Some(record) = completed_sensitive_record(run, step) {
+    return Some(format!(
+      "「{}」本轮已成功执行过一次（{}），再次执行前需要你的确认，以免重复发送 / 扣费。",
+      step.label,
+      record.level.label_zh()
+    ));
+  }
+  None
+}
+
 /// 所有步骤都已完成（或跳过）时返回真。
 pub fn all_steps_settled(steps: &[GroupOrchestrationStep]) -> bool {
   !steps.is_empty()
@@ -351,6 +538,7 @@ pub fn all_steps_settled(steps: &[GroupOrchestrationStep]) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::risk_gate::RiskLevel;
   use crate::storage::{AccountKey, GroupOrchestrationKind};
   use crate::providers::ProviderId;
 
@@ -376,6 +564,12 @@ mod tests {
       error: None,
       started_at_ms: None,
       duration_ms: None,
+      risk_level: RiskLevel::Safe,
+      risk_terms: Vec::new(),
+      confirmation: StepConfirmation::NotRequired,
+      attempt_count: 0,
+      failure_fingerprint: None,
+      failure_streak: 0,
     }
   }
 
@@ -540,6 +734,119 @@ mod tests {
       .collect();
     assert!(all_steps_settled(&done));
     assert_eq!(first_actionable_step(&done), None);
+  }
+
+  fn run_with_steps(steps: Vec<GroupOrchestrationStep>) -> GroupOrchestrationRun {
+    GroupOrchestrationRun {
+      id: "run1".to_string(),
+      kind: GroupOrchestrationKind::Pipeline,
+      title: "测试".to_string(),
+      prompt: "任务".to_string(),
+      status: crate::storage::GroupOrchestrationRunStatus::Running,
+      steps,
+      judge_step_id: None,
+      conclusion: String::new(),
+      user_msg_id: "u1".to_string(),
+      template_name: None,
+      created_at_ms: 1,
+      updated_at_ms: 1,
+      budget: crate::storage::RunBudgetState::default(),
+      completed_sensitive_steps: Vec::new(),
+      halt_code: None,
+      halt_detail: None,
+    }
+  }
+
+  #[test]
+  fn budget_halts_after_step_cap() {
+    let mut run = run_with_steps(vec![step(1, GroupOrchestrationStepStatus::Pending)]);
+    run.budget.max_step_runs = 2;
+    run.budget.step_runs = 2;
+    let halt = budget_halt(&run, 10).expect("should halt");
+    assert_eq!(halt.0, "budget_steps");
+    run.budget.step_runs = 1;
+    assert!(budget_halt(&run, 10).is_none());
+  }
+
+  #[test]
+  fn budget_halts_when_character_cap_would_be_exceeded() {
+    let mut run = run_with_steps(vec![step(1, GroupOrchestrationStepStatus::Pending)]);
+    run.budget.max_total_chars = 100;
+    run.budget.total_chars = 95;
+    let halt = budget_halt(&run, 10).expect("should halt");
+    assert_eq!(halt.0, "budget_chars");
+    assert!(budget_halt(&run, 5).is_none());
+  }
+
+  #[test]
+  fn consume_budget_counts_runs_and_characters() {
+    let mut run = run_with_steps(vec![step(1, GroupOrchestrationStepStatus::Pending)]);
+    consume_budget(&mut run, 1_234);
+    consume_budget(&mut run, 66);
+    assert_eq!(run.budget.step_runs, 2);
+    assert_eq!(run.budget.total_chars, 1_300);
+  }
+
+  #[test]
+  fn identical_failures_trigger_stuck_loop() {
+    let mut run = run_with_steps(vec![step(1, GroupOrchestrationStepStatus::Pending)]);
+    assert!(record_step_result(&mut run, 0, false, "timeout").is_none());
+    assert!(record_step_result(&mut run, 0, false, "timeout").is_none());
+    let halt = record_step_result(&mut run, 0, false, "timeout").expect("stuck");
+    assert_eq!(halt.0, "stuck_loop");
+    // 不同的错误重新计数；成功会清零。
+    let mut run = run_with_steps(vec![step(1, GroupOrchestrationStepStatus::Pending)]);
+    assert!(record_step_result(&mut run, 0, false, "e1").is_none());
+    assert!(record_step_result(&mut run, 0, false, "e2").is_none());
+    assert!(record_step_result(&mut run, 0, true, "").is_none());
+    assert_eq!(run.steps[0].failure_streak, 0);
+    assert!(run.steps[0].failure_fingerprint.is_none());
+  }
+
+  #[test]
+  fn high_risk_steps_require_confirmation() {
+    let mut s = step(1, GroupOrchestrationStepStatus::Pending);
+    s.instruction = "确认支付 ¥199 并删除旧订单".to_string();
+    enrich_step_risk(&mut s);
+    assert_eq!(s.risk_level, RiskLevel::Money);
+    assert_eq!(s.confirmation, StepConfirmation::Required);
+
+    let mut safe = step(2, GroupOrchestrationStepStatus::Pending);
+    safe.instruction = "整理会议纪要".to_string();
+    enrich_step_risk(&mut safe);
+    assert_eq!(safe.risk_level, RiskLevel::Safe);
+    assert_eq!(safe.confirmation, StepConfirmation::NotRequired);
+  }
+
+  #[test]
+  fn confirmation_blocker_covers_required_and_replay() {
+    let mut s = step(1, GroupOrchestrationStepStatus::Pending);
+    s.instruction = "发送周报给客户".to_string();
+    enrich_step_risk(&mut s);
+    assert_eq!(s.risk_level, RiskLevel::Outbound);
+    assert_eq!(s.confirmation, StepConfirmation::NotRequired);
+    let mut run = run_with_steps(vec![s.clone()]);
+    assert!(confirmation_blocker(&run, &run.steps[0]).is_none());
+    remember_sensitive_step(&mut run, &s, 10);
+    assert_eq!(run.completed_sensitive_steps.len(), 1);
+    let blocker = confirmation_blocker(&run, &run.steps[0]).expect("replay blocker");
+    assert!(blocker.contains("已成功执行过"));
+    // 用户确认后放行。
+    run.steps[0].confirmation = StepConfirmation::Confirmed;
+    assert!(confirmation_blocker(&run, &run.steps[0]).is_none());
+  }
+
+  #[test]
+  fn sensitive_records_dedupe_by_fingerprint() {
+    let mut s = step(1, GroupOrchestrationStepStatus::Pending);
+    s.instruction = "删除账号".to_string();
+    enrich_step_risk(&mut s);
+    let mut run = run_with_steps(vec![s.clone()]);
+    remember_sensitive_step(&mut run, &s, 1);
+    remember_sensitive_step(&mut run, &s, 2);
+    assert_eq!(run.completed_sensitive_steps.len(), 1);
+    assert_eq!(run.completed_sensitive_steps[0].at_ms, 2);
+    assert_eq!(run.completed_sensitive_steps[0].level, RiskLevel::Destructive);
   }
 
   #[test]

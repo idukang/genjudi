@@ -4647,6 +4647,13 @@ struct DotOAuthPending {
 
 const MAX_PROTOCOL_AUTO_APPROVALS: usize = 6;
 
+/// 单个协同步骤的执行结果；`Halted` 表示被闸门 / 预算保护性暂停，不是普通失败。
+enum OrchestrationStepOutcome {
+  Succeeded,
+  Failed,
+  Halted,
+}
+
 fn merge_protocol_reply_text(base: &str, incoming: &str) -> String {
   if base.trim().is_empty() {
     incoming.to_string()
@@ -4659,22 +4666,6 @@ fn merge_protocol_reply_text(base: &str, incoming: &str) -> String {
   }
 }
 
-fn contains_ascii_word_phrase(haystack_lower: &str, phrase: &str) -> bool {
-  let bytes = haystack_lower.as_bytes();
-  let mut offset = 0usize;
-  while let Some(pos) = haystack_lower[offset..].find(phrase) {
-    let start = offset + pos;
-    let end = start + phrase.len();
-    let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-    let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-    if before_ok && after_ok {
-      return true;
-    }
-    offset = start + 1;
-  }
-  false
-}
-
 fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
   if approval
     .options
@@ -4683,56 +4674,16 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
   {
     return true;
   }
-  let hint = approval.display_hint.as_deref().unwrap_or("");
-  let combined = format!("{} {}", approval.summary, hint);
-  let cjk_terms = [
-    "删除",
-    "移除",
-    "注销",
-    "清空",
-    "退出登录",
-    "退出账户",
-    "确认退出",
-    "支付",
-    "付款",
-    "购买",
-    "订阅",
-    "充值",
-    "转账",
-    "密码",
-    "更改邮箱",
-    "停用",
-    "封禁",
-    "银行卡",
-    "信用卡",
-  ];
-  if cjk_terms.iter().any(|t| combined.contains(t)) {
-    return true;
+  let mut parts: Vec<&str> = vec![approval.summary.as_str()];
+  if let Some(hint) = approval.display_hint.as_deref() {
+    parts.push(hint);
   }
-  let lower = combined.to_ascii_lowercase();
-  let ascii_terms = [
-    "delete",
-    "remove",
-    "logout",
-    "log out",
-    "sign out",
-    "payment",
-    "purchase",
-    "billing",
-    "checkout",
-    "subscribe",
-    "charge",
-    "transfer",
-    "password",
-    "deactivate",
-    "reset account",
-    "cardfill",
-    "card_fill",
-    "credit card",
-  ];
-  ascii_terms
-    .iter()
-    .any(|t| contains_ascii_word_phrase(&lower, t))
+  for opt in &approval.options {
+    parts.push(opt.label.as_str());
+  }
+  let assessment = crate::risk_gate::classify_all(&parts);
+  // 资金 / 删除类动作一律不自动放行；对外发送仍按用户的自动授权开关处理。
+  assessment.level.is_high_risk()
 }
 
 fn pick_protocol_auto_approve_decision(
@@ -11893,7 +11844,10 @@ impl SessionManager {
         msg.media = items;
       }
       if let Some(ap_opt) = pending_approval {
-        msg.pending_approval = ap_opt;
+        msg.pending_approval = ap_opt.map(|mut ap| {
+          crate::risk_gate::apply_to_approval(&mut ap, now_ms());
+          ap
+        });
       }
       let has_content = !msg.content.trim().is_empty() || !msg.media.is_empty();
       let notify_info = if prev_status != GroupReplyStatus::Done
@@ -12922,10 +12876,28 @@ impl SessionManager {
         .iter()
         .position(|m| m.id == msg_id && m.role == "assistant")
         .ok_or_else(|| "未找到对应的授权消息".to_string())?;
+      let pending = locked.store.cue_direct_chats[pos].messages[msg_idx]
+        .pending_approval
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| "当前消息没有待处理的授权请求".to_string())?;
+      // 超时默认拒绝：不给任何执行机会，并把拒绝说明留在消息里。
+      if crate::risk_gate::approval_expired(pending.risk_level, pending.requested_at_ms, now_ms()) {
+        let (note, _) = crate::risk_gate::timeout_refusal_note(pending.risk_level);
+        let msg_mut = &mut locked.store.cue_direct_chats[pos].messages[msg_idx];
+        msg_mut.pending_approval = None;
+        msg_mut.status = GroupReplyStatus::Error;
+        msg_mut.error = Some(note.clone());
+        msg_mut.stage_label = None;
+        let _ = save_store_atomic(&locked.store_path, &locked.store);
+        return Err(note);
+      }
+      // 资金 / 删除类动作禁止「始终允许」，即使客户端伪造了记忆决策也拒绝。
+      crate::risk_gate::validate_approval_decision(pending.risk_level, &clean_decision)?;
       let approval = locked.store.cue_direct_chats[pos].messages[msg_idx]
         .pending_approval
         .take()
-        .ok_or_else(|| "当前消息没有待处理的授权请求".to_string())?;
+        .unwrap_or(pending);
       let base_text = locked.store.cue_direct_chats[pos].messages[msg_idx]
         .content
         .clone();
@@ -21456,7 +21428,7 @@ impl SessionManager {
           stage_label: Some(stage_label),
           ..Default::default()
         });
-        steps.push(GroupOrchestrationStep {
+        let mut step = GroupOrchestrationStep {
           id: Uuid::new_v4().hyphenated().to_string(),
           label,
           role_title,
@@ -21470,7 +21442,15 @@ impl SessionManager {
           error: None,
           started_at_ms: None,
           duration_ms: None,
-        });
+          risk_level: Default::default(),
+          risk_terms: Vec::new(),
+          confirmation: crate::storage::StepConfirmation::NotRequired,
+          attempt_count: 0,
+          failure_fingerprint: None,
+          failure_streak: 0,
+        };
+        crate::group_orchestration::enrich_step_risk(&mut step);
+        steps.push(step);
       }
 
       let judge_step_id = if kind == GroupOrchestrationKind::CrossReview {
@@ -21531,6 +21511,10 @@ impl SessionManager {
         template_name: request.template_name.clone().filter(|s| !s.trim().is_empty()),
         created_at_ms: ts,
         updated_at_ms: ts,
+        budget: Default::default(),
+        completed_sensitive_steps: Vec::new(),
+        halt_code: None,
+        halt_detail: None,
       });
 
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
@@ -21663,14 +21647,21 @@ impl SessionManager {
         self.finish_orchestration(app, group_id, run_id).await;
         return;
       };
-      let ok = self
+      match self
         .execute_orchestration_step(app, group_id, run_id, idx)
-        .await;
-      if !ok {
-        self
-          .set_orchestration_run_status(app, group_id, run_id, GroupOrchestrationRunStatus::Failed)
-          .await;
-        return;
+        .await
+      {
+        OrchestrationStepOutcome::Succeeded => continue,
+        OrchestrationStepOutcome::Halted => {
+          // 闸门 / 预算已把整轮标为暂停并写好原因，这里不再覆盖状态。
+          return;
+        }
+        OrchestrationStepOutcome::Failed => {
+          self
+            .set_orchestration_run_status(app, group_id, run_id, GroupOrchestrationRunStatus::Failed)
+            .await;
+          return;
+        }
       }
     }
   }
@@ -21729,21 +21720,34 @@ impl SessionManager {
         .await;
       return;
     }
-    if results.iter().any(|ok| !ok) {
+    if results
+      .iter()
+      .any(|outcome| matches!(outcome, OrchestrationStepOutcome::Halted))
+    {
+      return;
+    }
+    if results
+      .iter()
+      .any(|outcome| matches!(outcome, OrchestrationStepOutcome::Failed))
+    {
       self
         .set_orchestration_run_status(app, group_id, run_id, GroupOrchestrationRunStatus::Failed)
         .await;
       return;
     }
     if let Some(idx) = judge_idx {
-      let ok = self
+      match self
         .execute_orchestration_step(app, group_id, run_id, idx)
-        .await;
-      if !ok {
-        self
-          .set_orchestration_run_status(app, group_id, run_id, GroupOrchestrationRunStatus::Failed)
-          .await;
-        return;
+        .await
+      {
+        OrchestrationStepOutcome::Succeeded => {}
+        OrchestrationStepOutcome::Halted => return,
+        OrchestrationStepOutcome::Failed => {
+          self
+            .set_orchestration_run_status(app, group_id, run_id, GroupOrchestrationRunStatus::Failed)
+            .await;
+          return;
+        }
       }
     }
     self.finish_orchestration(app, group_id, run_id).await;
@@ -21778,8 +21782,8 @@ impl SessionManager {
     group_id: &str,
     run_id: &str,
     idx: usize,
-  ) -> bool {
-    let (step, base_prompt, prior, total, is_judge, kind, user_msg_id) = {
+  ) -> OrchestrationStepOutcome {
+    let (step, base_prompt, prior, total, is_judge, kind, user_msg_id, blocker) = {
       let locked = self.inner.lock().await;
       let Some(run) = locked
         .store
@@ -21789,15 +21793,15 @@ impl SessionManager {
         .and_then(|g| g.orchestration.as_ref())
         .filter(|run| run.id == run_id)
       else {
-        return false;
+        return OrchestrationStepOutcome::Failed;
       };
       let Some(step) = run.steps.get(idx).cloned() else {
-        return false;
+        return OrchestrationStepOutcome::Failed;
       };
       if step.status == GroupOrchestrationStepStatus::Done
         && run.judge_step_id.as_deref() != Some(step.id.as_str())
       {
-        return true;
+        return OrchestrationStepOutcome::Succeeded;
       }
       let is_judge = run.judge_step_id.as_deref() == Some(step.id.as_str());
       let prior: Vec<(String, String, String)> = run
@@ -21815,6 +21819,7 @@ impl SessionManager {
         })
         .map(|(_, s)| (s.label.clone(), s.role_title.clone(), s.output.clone()))
         .collect();
+      let blocker = crate::group_orchestration::confirmation_blocker(run, &step);
       (
         step,
         run.prompt.clone(),
@@ -21823,19 +21828,25 @@ impl SessionManager {
         is_judge,
         run.kind,
         run.user_msg_id.clone(),
+        blocker,
       )
     };
 
-    let started = now_ms();
-    self
-      .mutate_orchestration(app, group_id, run_id, false, |run| {
-        if let Some(target) = run.steps.get_mut(idx) {
-          target.status = GroupOrchestrationStepStatus::Running;
-          target.started_at_ms = Some(started);
-          target.error = None;
-        }
-      })
-      .await;
+    // 资金 / 删除类动作、或重放已成功的敏感动作：先停下来等用户逐次确认。
+    if let Some(detail) = blocker {
+      self
+        .mutate_orchestration(app, group_id, run_id, true, |run| {
+          run.status = GroupOrchestrationRunStatus::Paused;
+          run.halt_code = Some("awaiting_confirmation".to_string());
+          run.halt_detail = Some(detail.clone());
+          if let Some(target) = run.steps.get_mut(idx) {
+            target.status = GroupOrchestrationStepStatus::AwaitingConfirmation;
+            target.error = Some(detail.clone());
+          }
+        })
+        .await;
+      return OrchestrationStepOutcome::Halted;
+    }
 
     let prompt = match kind {
       GroupOrchestrationKind::Pipeline => crate::group_orchestration::build_pipeline_step_prompt(
@@ -21869,6 +21880,45 @@ impl SessionManager {
       }
     };
 
+    // 预算：单轮执行次数 / 累计字符数超限时不再继续，避免重试失控。
+    let prompt_chars = prompt.chars().count();
+    let budget_block = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.orchestration.as_ref())
+        .filter(|run| run.id == run_id)
+        .and_then(|run| crate::group_orchestration::budget_halt(run, prompt_chars))
+    };
+    if let Some((code, detail)) = budget_block {
+      self
+        .mutate_orchestration(app, group_id, run_id, true, |run| {
+          run.status = GroupOrchestrationRunStatus::Failed;
+          run.halt_code = Some(code.to_string());
+          run.halt_detail = Some(detail.clone());
+        })
+        .await;
+      return OrchestrationStepOutcome::Halted;
+    }
+
+    let started = now_ms();
+    self
+      .mutate_orchestration(app, group_id, run_id, true, |run| {
+        crate::group_orchestration::consume_budget(run, prompt_chars);
+        run.halt_code = None;
+        run.halt_detail = None;
+        if let Some(target) = run.steps.get_mut(idx) {
+          target.status = GroupOrchestrationStepStatus::Running;
+          target.started_at_ms = Some(started);
+          target.error = None;
+          target.attempt_count = target.attempt_count.saturating_add(1);
+        }
+      })
+      .await;
+
     let _ = self
       .run_group_member_turn_with_failover(
         app,
@@ -21899,6 +21949,10 @@ impl SessionManager {
     };
     let succeeded = matches!(msg_status, GroupReplyStatus::Done) && !msg_content.trim().is_empty();
     let step_duration = msg_duration.unwrap_or(duration);
+    let failure_text = msg_error
+      .filter(|e| !e.trim().is_empty())
+      .unwrap_or_else(|| "该步骤未完成，可单独重试".to_string());
+    let mut stuck_halt: Option<(&'static str, String)> = None;
     self
       .mutate_orchestration(app, group_id, run_id, true, |run| {
         if let Some(target) = run.steps.get_mut(idx) {
@@ -21912,16 +21966,32 @@ impl SessionManager {
             }
           } else {
             target.status = GroupOrchestrationStepStatus::Failed;
-            target.error = Some(
-              msg_error
-                .filter(|e| !e.trim().is_empty())
-                .unwrap_or_else(|| "该步骤未完成，可单独重试".to_string()),
-            );
+            target.error = Some(failure_text.clone());
           }
+        }
+        stuck_halt = crate::group_orchestration::record_step_result(
+          run,
+          idx,
+          succeeded,
+          &failure_text,
+        );
+        if succeeded {
+          crate::group_orchestration::remember_sensitive_step(run, &step, now_ms());
+        }
+        if let Some((code, detail)) = &stuck_halt {
+          run.status = GroupOrchestrationRunStatus::Paused;
+          run.halt_code = Some((*code).to_string());
+          run.halt_detail = Some(detail.clone());
         }
       })
       .await;
-    succeeded
+    if stuck_halt.is_some() {
+      OrchestrationStepOutcome::Halted
+    } else if succeeded {
+      OrchestrationStepOutcome::Succeeded
+    } else {
+      OrchestrationStepOutcome::Failed
+    }
   }
 
   /// 暂停 / 继续 / 单步重试 / 改写中间结果 / 取消 / 清除协同记录。
@@ -21978,6 +22048,28 @@ impl SessionManager {
         }
         {
           let locked = self.inner.lock().await;
+          let guard = locked
+            .store
+            .group_chats
+            .iter()
+            .find(|g| g.id == group_id)
+            .and_then(|g| g.orchestration.as_ref())
+            .filter(|run| run.id == run_id)
+            .and_then(|run| run.halt_code.as_deref().map(|c| (c.to_string(), run.halt_detail.clone())));
+          if let Some((code, detail)) = guard {
+            if code == "awaiting_confirmation" {
+              return Err("有高风险步骤等待确认，请先点「确认执行」或「跳过本步」".to_string());
+            }
+            if code.starts_with("budget_") {
+              return Err(format!(
+                "本场协同已达执行预算上限（{}），请新建一场协同或精简步骤。",
+                detail.unwrap_or_else(|| "预算已耗尽".to_string())
+              ));
+            }
+          }
+        }
+        {
+          let locked = self.inner.lock().await;
           let still_running = locked
             .store
             .group_chats
@@ -22002,9 +22094,17 @@ impl SessionManager {
           if let Some(group) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
             if let Some(run) = group.orchestration.as_mut().filter(|run| run.id == run_id) {
               run.status = GroupOrchestrationRunStatus::Running;
+              run.halt_code = None;
+              run.halt_detail = None;
               for step in run.steps.iter_mut() {
                 if step.status == GroupOrchestrationStepStatus::Failed {
                   step.status = GroupOrchestrationStepStatus::Pending;
+                  // 资金 / 删除类动作：每次重新执行都要再确认一次。
+                  if step.risk_level.is_high_risk() {
+                    step.confirmation = crate::storage::StepConfirmation::Required;
+                  }
+                  step.failure_streak = 0;
+                  step.failure_fingerprint = None;
                 }
               }
               run.updated_at_ms = now_ms();
@@ -22071,11 +22171,18 @@ impl SessionManager {
             step.error = None;
             step.duration_ms = None;
             step.started_at_ms = None;
+            step.failure_streak = 0;
+            step.failure_fingerprint = None;
+            if step.risk_level.is_high_risk() {
+              step.confirmation = crate::storage::StepConfirmation::Required;
+            }
           }
           if run.kind == GroupOrchestrationKind::CrossReview && run.judge_step_id.as_deref() == Some(step_id.as_str()) {
             run.conclusion.clear();
           }
           run.status = GroupOrchestrationRunStatus::Running;
+          run.halt_code = None;
+          run.halt_detail = None;
           run.updated_at_ms = now_ms();
           if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
             return Err(err);
@@ -22087,6 +22194,114 @@ impl SessionManager {
         };
         let _ = msg_id;
         self.spawn_group_orchestration(app, group_id.clone(), run_id.clone());
+      }
+      "confirm_step" => {
+        let step_id = step_id
+          .map(|s| s.trim().to_string())
+          .filter(|s| !s.is_empty())
+          .ok_or_else(|| "缺少要确认的步骤标识".to_string())?;
+        {
+          let mut locked = self.inner.lock().await;
+          locked.orchestration_stop.remove(&run_id);
+          let g_idx = locked
+            .store
+            .group_chats
+            .iter()
+            .position(|g| g.id == group_id)
+            .ok_or_else(|| "未找到对应的群聊".to_string())?;
+          let run = locked.store.group_chats[g_idx]
+            .orchestration
+            .as_mut()
+            .filter(|run| run.id == run_id)
+            .ok_or_else(|| "未找到对应的协同记录".to_string())?;
+          let step = run
+            .steps
+            .iter_mut()
+            .find(|s| s.id == step_id)
+            .ok_or_else(|| "未找到对应的协同步骤".to_string())?;
+          if !matches!(
+            step.status,
+            GroupOrchestrationStepStatus::AwaitingConfirmation
+              | GroupOrchestrationStepStatus::Pending
+              | GroupOrchestrationStepStatus::Failed
+          ) {
+            return Err("该步骤当前不可确认（可能已完成或正在执行）".to_string());
+          }
+          step.confirmation = crate::storage::StepConfirmation::Confirmed;
+          step.status = GroupOrchestrationStepStatus::Pending;
+          step.error = None;
+          step.failure_streak = 0;
+          step.failure_fingerprint = None;
+          run.status = GroupOrchestrationRunStatus::Running;
+          run.halt_code = None;
+          run.halt_detail = None;
+          run.updated_at_ms = now_ms();
+          if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+            return Err(err);
+          }
+        }
+        let snap = {
+          let locked = self.inner.lock().await;
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+        self.spawn_group_orchestration(app, group_id.clone(), run_id.clone());
+      }
+      "skip_step" => {
+        let step_id = step_id
+          .map(|s| s.trim().to_string())
+          .filter(|s| !s.is_empty())
+          .ok_or_else(|| "缺少要跳过的步骤标识".to_string())?;
+        let should_continue = {
+          let mut locked = self.inner.lock().await;
+          locked.orchestration_stop.remove(&run_id);
+          let g_idx = locked
+            .store
+            .group_chats
+            .iter()
+            .position(|g| g.id == group_id)
+            .ok_or_else(|| "未找到对应的群聊".to_string())?;
+          let run = locked.store.group_chats[g_idx]
+            .orchestration
+            .as_mut()
+            .filter(|run| run.id == run_id)
+            .ok_or_else(|| "未找到对应的协同记录".to_string())?;
+          let step = run
+            .steps
+            .iter_mut()
+            .find(|s| s.id == step_id)
+            .ok_or_else(|| "未找到对应的协同步骤".to_string())?;
+          if matches!(
+            step.status,
+            GroupOrchestrationStepStatus::Done | GroupOrchestrationStepStatus::Running
+          ) {
+            return Err("该步骤已完成或正在执行，无法跳过".to_string());
+          }
+          step.status = GroupOrchestrationStepStatus::Skipped;
+          step.confirmation = crate::storage::StepConfirmation::NotRequired;
+          step.error = None;
+          let settled = crate::group_orchestration::all_steps_settled(&run.steps);
+          run.halt_code = None;
+          run.halt_detail = None;
+          run.status = if settled {
+            GroupOrchestrationRunStatus::Done
+          } else {
+            GroupOrchestrationRunStatus::Running
+          };
+          run.updated_at_ms = now_ms();
+          if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+            return Err(err);
+          }
+          !settled
+        };
+        let snap = {
+          let locked = self.inner.lock().await;
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+        if should_continue {
+          self.spawn_group_orchestration(app, group_id.clone(), run_id.clone());
+        }
       }
       "update_step_output" => {
         let step_id = step_id
@@ -22171,10 +22386,14 @@ impl SessionManager {
             ) {
               run.status = GroupOrchestrationRunStatus::Cancelled;
             }
+            run.halt_code = None;
+            run.halt_detail = None;
             for step in run.steps.iter_mut() {
               if matches!(
                 step.status,
-                GroupOrchestrationStepStatus::Pending | GroupOrchestrationStepStatus::Waiting
+                GroupOrchestrationStepStatus::Pending
+                  | GroupOrchestrationStepStatus::Waiting
+                  | GroupOrchestrationStepStatus::AwaitingConfirmation
               ) {
                 step.status = GroupOrchestrationStepStatus::Skipped;
                 pending_msg_ids.push(step.message_id.clone());

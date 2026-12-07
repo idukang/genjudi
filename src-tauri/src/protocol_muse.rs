@@ -1306,6 +1306,9 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
     allow_always_scope,
     summary,
     options,
+    requested_at_ms: 0,
+    risk_level: Default::default(),
+    risk_terms: Vec::new(),
   }
 }
 

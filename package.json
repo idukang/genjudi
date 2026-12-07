@@ -1,11 +1,12 @@
 {
   "name": "multi-agent-account-manager",
   "private": true,
-  "version": "0.5.2",
+  "version": "0.6.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test:presets": "node --test tests/*.test.mjs",
     "preview": "vite preview",
     "tauri": "tauri"
   },

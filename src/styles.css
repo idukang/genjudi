@@ -4060,6 +4060,32 @@ body,
   gap: 6px;
 }
 
+.direct-approval-risk {
+  align-self: flex-start;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 999px;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+}
+.direct-approval-risk.risk-outbound {
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+.direct-approval-risk.risk-destructive {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+.direct-approval-risk.risk-money {
+  color: #b45309;
+  background: #fef3c7;
+  border-color: #fde68a;
+}
+.direct-approval-risk-note {
+  font-size: 11px;
+  color: var(--text-sub);
+}
+
 .direct-attach-btn {
   min-width: 34px;
   padding: 0 10px;
@@ -4661,7 +4687,26 @@ body,
 
 .skill-presets-row {
   display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.ext-preset-group {
+  display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ext-preset-group-label {
+  font-size: 11px;
+  color: var(--text-sub);
+  min-width: 64px;
+}
+
+.ext-preset-chips {
+  display: flex;
   flex-wrap: wrap;
   gap: 5px;
 }
@@ -10692,6 +10737,44 @@ body.wx-col-resizing * {
 .orch-run-status.done { color: var(--online, #059669); background: rgba(16, 185, 129, 0.12); }
 .orch-run-status.failed { color: var(--danger); background: var(--danger-soft); }
 .orch-run-status.cancelled { color: var(--text-sub); background: var(--card-hover); }
+
+.orch-run-budget {
+  font-size: 11px;
+  color: var(--text-sub);
+  white-space: nowrap;
+}
+
+.orch-step-risk {
+  font-size: 10px;
+  border-radius: 999px;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.orch-step-risk.risk-outbound { color: var(--primary); background: var(--primary-soft); }
+.orch-step-risk.risk-destructive { color: var(--danger); background: var(--danger-soft); }
+.orch-step-risk.risk-money { color: #b45309; background: #fef3c7; border-color: #fde68a; }
+
+.orch-halt-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  border-radius: 8px;
+  padding: 8px 10px;
+  color: var(--warn-text, #92400e);
+  background: var(--warn-bg, #fef3c7);
+  border: 1px solid var(--warn-border, #fde68a);
+}
+.orch-halt-banner span { color: var(--text-main); }
+.orch-halt-banner.halt-budget_steps,
+.orch-halt-banner.halt-budget_chars,
+.orch-halt-banner.halt-stuck_loop {
+  color: var(--danger-text, var(--danger));
+  background: var(--danger-soft);
+  border-color: var(--danger);
+}
+.orch-halt-hint { font-size: 11px; color: var(--text-sub) !important; }
 
 .orch-panel-body {
   padding: 8px 10px 10px;

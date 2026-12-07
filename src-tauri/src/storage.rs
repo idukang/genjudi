@@ -1,4 +1,5 @@
 use crate::providers::ProviderId;
+use crate::risk_gate::RiskLevel;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -536,9 +537,70 @@ pub enum GroupOrchestrationStepStatus {
   Pending,
   Running,
   Waiting, // 互评汇总中等待同层其他成员
+  /// 高风险步骤等待用户逐次确认（资金 / 删除类，或重放已成功的敏感动作）。
+  AwaitingConfirmation,
   Done,
   Failed,
   Skipped,
+}
+
+/// 单步确认状态：资金 / 删除类步骤每次执行都要重新确认。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepConfirmation {
+  #[default]
+  NotRequired,
+  Required,
+  Confirmed,
+}
+
+/// 单次协同的执行预算：防止重试 / 继续导致无限重放。
+pub const DEFAULT_MAX_STEP_RUNS: u32 = 30;
+pub const DEFAULT_MAX_TOTAL_CHARS: u32 = 400_000;
+
+fn default_run_max_step_runs() -> u32 {
+  DEFAULT_MAX_STEP_RUNS
+}
+
+fn default_run_max_total_chars() -> u32 {
+  DEFAULT_MAX_TOTAL_CHARS
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunBudgetState {
+  #[serde(default = "default_run_max_step_runs")]
+  pub max_step_runs: u32,
+  #[serde(default = "default_run_max_total_chars")]
+  pub max_total_chars: u32,
+  #[serde(default)]
+  pub step_runs: u32,
+  #[serde(default)]
+  pub total_chars: u32,
+}
+
+impl Default for RunBudgetState {
+  fn default() -> Self {
+    Self {
+      max_step_runs: DEFAULT_MAX_STEP_RUNS,
+      max_total_chars: DEFAULT_MAX_TOTAL_CHARS,
+      step_runs: 0,
+      total_chars: 0,
+    }
+  }
+}
+
+/// 本轮已成功的敏感动作记录：重试 / 继续时用于防止静默重放。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletedSensitiveStep {
+  pub step_id: String,
+  pub fingerprint: String,
+  pub level: RiskLevel,
+  #[serde(default)]
+  pub label: String,
+  #[serde(default)]
+  pub at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -568,6 +630,22 @@ pub struct GroupOrchestrationStep {
   pub started_at_ms: Option<u64>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub duration_ms: Option<u64>,
+  /// 本步风险分级（由指令 / 岗位职责判定）。
+  #[serde(default)]
+  pub risk_level: RiskLevel,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub risk_terms: Vec<String>,
+  /// 是否需要用户逐次确认后才能执行。
+  #[serde(default)]
+  pub confirmation: StepConfirmation,
+  /// 本步已执行次数（含重试）。
+  #[serde(default)]
+  pub attempt_count: u32,
+  /// 上一次失败的指纹，用于识别「同样失败反复重试」的卡死循环。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub failure_fingerprint: Option<String>,
+  #[serde(default)]
+  pub failure_streak: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,6 +673,18 @@ pub struct GroupOrchestrationRun {
   pub created_at_ms: u64,
   #[serde(default)]
   pub updated_at_ms: u64,
+  /// 本轮执行预算与消耗。
+  #[serde(default)]
+  pub budget: RunBudgetState,
+  /// 本轮已成功的敏感 / 对外动作，用于防止重试时静默重放。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub completed_sensitive_steps: Vec<CompletedSensitiveStep>,
+  /// 被保护性暂停的原因代码：budget_steps / budget_chars / stuck_loop / awaiting_confirmation。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub halt_code: Option<String>,
+  /// 停机原因的补充说明（数字、命中词等），界面直接展示。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub halt_detail: Option<String>,
 }
 
 /// 前端发起的协同编排请求。
@@ -716,6 +806,15 @@ pub struct DirectApprovalRequest {
   pub summary: String,
   #[serde(default)]
   pub options: Vec<DirectApprovalOption>,
+  /// 授权请求发出时间（毫秒）；超时未处理按默认拒绝。
+  #[serde(default)]
+  pub requested_at_ms: u64,
+  /// 风险分级，见 `risk_gate`。
+  #[serde(default)]
+  pub risk_level: RiskLevel,
+  /// 命中的风险词，供界面提示。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub risk_terms: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

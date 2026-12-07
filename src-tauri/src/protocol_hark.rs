@@ -554,6 +554,9 @@ fn extract_hark_pending_approval_inner(
               allow_always_scope: None,
               summary,
               options,
+              requested_at_ms: 0,
+              risk_level: Default::default(),
+              risk_terms: Vec::new(),
             });
           }
         }

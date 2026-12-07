@@ -10,6 +10,7 @@ mod protocol_muse;
 mod protocol_xiaodou;
 mod providers;
 mod proxy_bridge;
+mod risk_gate;
 mod session_manager;
 mod singbox_sidecar;
 mod site_adapters;

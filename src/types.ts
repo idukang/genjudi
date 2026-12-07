@@ -250,9 +250,30 @@ export type GroupOrchestrationStepStatus =
   | "pending"
   | "running"
   | "waiting"
+  | "awaiting_confirmation"
   | "done"
   | "failed"
   | "skipped";
+
+/** 风险分级：资金 > 删除/注销 > 对外发送 > 安全。 */
+export type RiskLevel = "safe" | "outbound" | "destructive" | "money";
+
+export type StepConfirmation = "not_required" | "required" | "confirmed";
+
+export interface RunBudgetState {
+  maxStepRuns: number;
+  maxTotalChars: number;
+  stepRuns: number;
+  totalChars: number;
+}
+
+export interface CompletedSensitiveStep {
+  stepId: string;
+  fingerprint: string;
+  level: RiskLevel;
+  label: string;
+  atMs: number;
+}
 
 export interface GroupRolePreset {
   id: string;
@@ -293,6 +314,12 @@ export interface GroupOrchestrationStep {
   error?: string | null;
   startedAtMs?: number | null;
   durationMs?: number | null;
+  riskLevel?: RiskLevel;
+  riskTerms?: string[];
+  confirmation?: StepConfirmation;
+  attemptCount?: number;
+  failureFingerprint?: string | null;
+  failureStreak?: number;
 }
 
 export interface GroupOrchestrationRun {
@@ -308,6 +335,10 @@ export interface GroupOrchestrationRun {
   templateName?: string | null;
   createdAtMs: number;
   updatedAtMs: number;
+  budget?: RunBudgetState;
+  completedSensitiveSteps?: CompletedSensitiveStep[];
+  haltCode?: string | null;
+  haltDetail?: string | null;
 }
 
 export interface GroupOrchestrationStepDraft {
@@ -395,6 +426,9 @@ export interface DirectApprovalRequest {
   messageRevision?: number | null;
   summary: string;
   options: DirectApprovalOption[];
+  requestedAtMs?: number;
+  riskLevel?: RiskLevel;
+  riskTerms?: string[];
 }
 
 export interface DirectUploadAttachment {

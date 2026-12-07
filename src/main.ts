@@ -1,6 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
+import {
+  API_PRESET_CATEGORY_LABELS,
+  API_PROVIDER_PRESETS,
+  type ApiPresetCategory,
+  type ApiProviderPreset,
+} from "./api-presets";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -58,6 +64,7 @@ import type {
   ProxyPool,
   ProxyTestResult,
   QuotaDetail,
+  RiskLevel,
   ScanQrResult,
   SiteAdaptersSnapshot,
   SubscriptionNode,
@@ -887,7 +894,8 @@ function builtinOrgTemplates(): GroupOrgTemplate[] {
   ];
 }
 
-const EXTERNAL_AGENT_PRESETS: Array<{
+type ExternalAgentPreset = {
+  id: string;
   label: string;
   kind: ExternalAgentKind;
   name: string;
@@ -895,35 +903,27 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   model: string;
   command: string;
   args: string;
-}> = [
+  category: ApiPresetCategory | "cli";
+  note: string;
+};
+
+const API_PRESET_TO_EXTERNAL = (preset: ApiProviderPreset): ExternalAgentPreset => ({
+  id: `api-${preset.id}`,
+  label: preset.label,
+  kind: "openai_api",
+  name: preset.name,
+  baseUrl: preset.baseUrl,
+  model: preset.model,
+  command: "",
+  args: "",
+  category: preset.category,
+  note: getLanguage() === "en" ? preset.noteEn : preset.noteZh,
+});
+
+const EXTERNAL_AGENT_PRESETS: ExternalAgentPreset[] = [
+  ...API_PROVIDER_PRESETS.map(API_PRESET_TO_EXTERNAL),
   {
-    label: "OpenAI",
-    kind: "openai_api",
-    name: "GPT-4o",
-    baseUrl: "https://api.openai.com/v1",
-    model: "gpt-4o",
-    command: "",
-    args: "",
-  },
-  {
-    label: "DeepSeek",
-    kind: "openai_api",
-    name: "DeepSeek",
-    baseUrl: "https://api.deepseek.com/v1",
-    model: "deepseek-chat",
-    command: "",
-    args: "",
-  },
-  {
-    label: "Ollama 本地",
-    kind: "openai_api",
-    name: "Ollama-Qwen",
-    baseUrl: "http://127.0.0.1:11434/v1",
-    model: "qwen2.5:14b",
-    command: "",
-    args: "",
-  },
-  {
+    id: "cli-claude",
     label: "Claude CLI",
     kind: "local_cli",
     name: "Claude-Code",
@@ -931,8 +931,11 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     model: "",
     command: "claude",
     args: "-p",
+    category: "cli",
+    note: "",
   },
   {
+    id: "cli-codex",
     label: "Codex CLI",
     kind: "local_cli",
     name: "Codex-CLI",
@@ -940,6 +943,8 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     model: "",
     command: "codex",
     args: "exec {prompt}",
+    category: "cli",
+    note: "",
   },
 ];
 
@@ -6013,13 +6018,32 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const eModal = modal;
     const saving = Boolean(eModal.saving);
     const agents = state.externalAgents ?? [];
-    const presetsHtml = EXTERNAL_AGENT_PRESETS.filter(
-      (p) => !isMobilePlatform(platform) || p.kind === "openai_api"
-    )
-      .map(
-        (p) =>
-          `<button class="skill-preset-chip" data-ext-preset-name="${escapeHtml(p.name)}" type="button" ${saving ? "disabled" : ""}>+ ${escapeHtml(p.label)}</button>`
-      )
+    const presetCategories: Array<ApiPresetCategory | "cli"> = [
+      "free",
+      "local",
+      "mainstream",
+      "cli",
+    ];
+    const presetsHtml = presetCategories
+      .map((category) => {
+        const items = EXTERNAL_AGENT_PRESETS.filter(
+          (p) =>
+            p.category === category &&
+            (!isMobilePlatform(platform) || p.kind === "openai_api")
+        );
+        if (items.length === 0) return "";
+        const groupLabel =
+          category === "cli" ? t("本地 CLI") : t(API_PRESET_CATEGORY_LABELS[category].zh);
+        return `<div class="ext-preset-group">
+          <span class="ext-preset-group-label">${escapeHtml(groupLabel)}</span>
+          <div class="ext-preset-chips">${items
+            .map(
+              (p) =>
+                `<button class="skill-preset-chip" data-ext-preset-id="${escapeHtml(p.id)}" title="${escapeHtml(p.note)}" type="button" ${saving ? "disabled" : ""}>+ ${escapeHtml(p.label)}</button>`
+            )
+            .join("")}</div>
+        </div>`;
+      })
       .join("");
     const listHtml =
       agents.length === 0
@@ -7830,13 +7854,29 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                     : msg.status === "streaming"
                       ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
                       : "";
+              const approvalRisk = msg.pendingApproval?.riskLevel;
+              const approvalHighRisk =
+                approvalRisk === "money" || approvalRisk === "destructive";
+              const approvalRiskHtml =
+                approvalRisk && approvalRisk !== "safe"
+                  ? `<div class="direct-approval-risk risk-${approvalRisk}">⚠ ${escapeHtml(riskLevelLabel(approvalRisk))}${(msg.pendingApproval?.riskTerms ?? []).length > 0 ? ` · ${escapeHtml((msg.pendingApproval?.riskTerms ?? []).slice(0, 4).join("、"))}` : ""}</div>${
+                      approvalHighRisk
+                        ? `<div class="direct-approval-risk-note">${tHtml("资金 / 删除类操作必须逐次确认，不能使用「始终允许」。")}</div>`
+                        : ""
+                    }`
+                  : "";
+              const approvalOptions =
+                msg.pendingApproval?.options.filter(
+                  (opt) => !(approvalHighRisk && isRememberDecision(opt.decision))
+                ) ?? [];
               const approvalHtml =
                 msg.status === "waiting_approval" && msg.pendingApproval
                   ? `<div class="direct-approval-card">
                       <div class="direct-approval-title">${tHtml("需要授权确认")}</div>
+                      ${approvalRiskHtml}
                       <div class="direct-approval-summary">${escapeHtml(msg.pendingApproval.summary)}</div>
                       <div class="direct-approval-actions">
-                        ${msg.pendingApproval.options
+                        ${approvalOptions
                           .map(
                             (opt) =>
                               `<button class="btn mini-test-btn direct-approve-action-btn ${opt.destructive ? "danger-outline" : "primary"}" data-approve-msg-id="${escapeHtml(msg.id)}" data-approve-decision="${escapeHtml(opt.decision)}" type="button" ${cueStageBusy ? "disabled" : ""}>${escapeHtml(opt.label)}</button>`
@@ -9299,6 +9339,31 @@ function getLatestRoundCompletedReplies(
   return { userText: group.messages[lastUserIdx].content.trim(), replies };
 }
 
+function riskLevelLabel(level: RiskLevel | null | undefined): string {
+  switch (level) {
+    case "money":
+      return t("资金操作");
+    case "destructive":
+      return t("删除 / 注销");
+    case "outbound":
+      return t("对外发送");
+    default:
+      return "";
+  }
+}
+
+function isRememberDecision(decision: string): boolean {
+  const d = decision.trim().toLowerCase();
+  return (
+    d.includes("always") ||
+    d.includes("session") ||
+    d.includes("remember") ||
+    d.includes("永久") ||
+    d.includes("始终") ||
+    d.includes("记住")
+  );
+}
+
 function orchestrationStatusLabel(status: GroupOrchestrationRunStatus): string {
   switch (status) {
     case "running":
@@ -9324,6 +9389,8 @@ function orchestrationStepStatusLabel(status: GroupOrchestrationStepStatus): str
       return "执行中";
     case "waiting":
       return "等待同层";
+    case "awaiting_confirmation":
+      return "等待确认";
     case "done":
       return "已完成";
     case "failed":
@@ -9337,6 +9404,21 @@ function orchestrationStepStatusLabel(status: GroupOrchestrationStepStatus): str
 
 function orchestrationKindLabel(kind: GroupOrchestrationKind): string {
   return kind === "cross_review" ? t("互评汇总") : t("接力流水线");
+}
+
+function orchestrationHaltLabel(code: string | null | undefined): string {
+  switch (code) {
+    case "awaiting_confirmation":
+      return t("有高风险步骤等待确认");
+    case "budget_steps":
+      return t("已达单轮执行次数上限");
+    case "budget_chars":
+      return t("已达单轮字符预算");
+    case "stuck_loop":
+      return t("检测到重复失败，已停止自动重试");
+    default:
+      return code ? t("已保护性暂停") : "";
+  }
 }
 
 function formatDurationMs(ms: number | null | undefined): string {
@@ -9478,13 +9560,19 @@ function renderOrchestrationPanel(state: ManagerSnapshot, group: GroupChatRecord
                     ${role ? `<span class="orch-run-step-role">${escapeHtml(role)}</span>` : ""}
                     <span class="orch-run-step-member">${escapeHtml(meta.alias)}</span>
                     <span class="orch-step-status ${step.status}">${escapeHtml(t(orchestrationStepStatusLabel(step.status)))}</span>
+                    ${
+                      step.riskLevel && step.riskLevel !== "safe"
+                        ? `<span class="orch-step-risk risk-${step.riskLevel}" title="${escapeHtml((step.riskTerms ?? []).join("、"))}">⚠ ${escapeHtml(riskLevelLabel(step.riskLevel))}</span>`
+                        : ""
+                    }
                     ${duration ? `<span class="orch-run-step-duration">${escapeHtml(duration)}</span>` : ""}
                     <span class="orch-run-step-ops">
+                      ${step.status === "awaiting_confirmation" ? `<button class="mini-btn primary-text" data-orch-confirm-step="${escapeHtml(step.id)}" type="button">${tHtml("确认执行")}</button><button class="mini-btn" data-orch-skip-step="${escapeHtml(step.id)}" type="button">${tHtml("跳过本步")}</button>` : ""}
                       ${step.status === "failed" ? `<button class="mini-btn primary-text" data-orch-retry-step="${escapeHtml(step.id)}" type="button">${tHtml("重试")}</button>` : ""}
                       ${step.status === "done" ? `<button class="mini-btn" data-orch-edit-step="${escapeHtml(step.id)}" type="button">${tHtml("改写")}</button>` : ""}
                     </span>
                   </div>
-                  ${step.status === "failed" && step.error ? `<div class="orch-run-step-error">${escapeHtml(tBackend(step.error))}</div>` : ""}
+                  ${(step.status === "failed" || step.status === "awaiting_confirmation") && step.error ? `<div class="orch-run-step-error">${escapeHtml(tBackend(step.error))}</div>` : ""}
                   ${isEditing ? renderOrchestrationStepEditor(state, group, run, step) : ""}
                 </div>
               `;
@@ -9503,6 +9591,7 @@ function renderOrchestrationPanel(state: ManagerSnapshot, group: GroupChatRecord
         <span class="orch-panel-title">${escapeHtml(run.title || group.name)}</span>
         <span class="orch-run-status ${statusTone}">${escapeHtml(t(orchestrationStatusLabel(run.status)))}</span>
         <span class="orch-run-progress">${t("{0}/{1} 步", doneCount, run.steps.length)}</span>
+        ${run.budget ? `<span class="orch-run-budget" title="${tHtml("单轮执行预算：{0} 次 / 上限 {1} 次；输入 {2} 字 / 上限 {3} 字", run.budget.stepRuns, run.budget.maxStepRuns, run.budget.totalChars, run.budget.maxTotalChars)}">${t("预算 {0}/{1}", run.budget.stepRuns, run.budget.maxStepRuns)}</span>` : ""}
         <span class="orch-panel-spacer"></span>
         ${isBusy ? `<button class="mini-btn" data-orch-action="pause" type="button">${tHtml("暂停")}</button>` : ""}
         ${canResume ? `<button class="mini-btn primary-text" data-orch-action="resume" type="button">${tHtml("继续")}</button>` : ""}
@@ -9516,6 +9605,15 @@ function renderOrchestrationPanel(state: ManagerSnapshot, group: GroupChatRecord
           : `
         <div class="orch-panel-body">
           <div class="orch-panel-prompt"><span class="orch-panel-prompt-label">${tHtml("任务目标")}</span>${escapeHtml(run.prompt.trim().slice(0, 400))}</div>
+          ${
+            run.haltCode
+              ? `<div class="orch-halt-banner halt-${escapeHtml(run.haltCode)}">
+                  <strong>${escapeHtml(t(orchestrationHaltLabel(run.haltCode)))}</strong>
+                  ${run.haltDetail ? `<span>${escapeHtml(tBackend(run.haltDetail))}</span>` : ""}
+                  ${run.haltCode === "awaiting_confirmation" ? `<span class="orch-halt-hint">${tHtml("在上面的步骤旁点「确认执行」或「跳过本步」。资金 / 删除类操作不会记住授权。")}</span>` : ""}
+                </div>`
+              : ""
+          }
           <div class="orch-chart run">${layerSections}</div>
           ${
             run.conclusion.trim()
@@ -11181,6 +11279,38 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         groupId: group.id,
         runId: run.id,
         action: "retry_step",
+        stepId,
+        output: null,
+      });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-orch-confirm-step]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const group = activeGroupForGate();
+      const stepId = btn.dataset.orchConfirmStep;
+      const run = group?.orchestration;
+      if (!group || !run || !stepId || modal.kind !== "none") return;
+      await callCommand("group_orchestration_action", {
+        groupId: group.id,
+        runId: run.id,
+        action: "confirm_step",
+        stepId,
+        output: null,
+      });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-orch-skip-step]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const group = activeGroupForGate();
+      const stepId = btn.dataset.orchSkipStep;
+      const run = group?.orchestration;
+      if (!group || !run || !stepId || modal.kind !== "none") return;
+      await callCommand("group_orchestration_action", {
+        groupId: group.id,
+        runId: run.id,
+        action: "skip_step",
         stepId,
         output: null,
       });
@@ -15851,11 +15981,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-ext-preset-name]").forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>("[data-ext-preset-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "external-agents" || modal.saving) return;
-      const presetName = btn.dataset.extPresetName;
-      const preset = EXTERNAL_AGENT_PRESETS.find((p) => p.name === presetName);
+      const presetId = btn.dataset.extPresetId;
+      const preset = EXTERNAL_AGENT_PRESETS.find((p) => p.id === presetId);
       if (!preset) return;
       if (preset.kind === "local_cli" && isMobilePlatform(snapshot?.platform)) return;
       modal.formKind = preset.kind;
