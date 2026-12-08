@@ -1170,40 +1170,6 @@ async fn import_cloud_sync_config_uri(
     .await
 }
 
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn update_webdav_auto_sync(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  url: String,
-  username: String,
-  password: String,
-  filename: Option<String>,
-  sync_passphrase: String,
-  auto_sync_enabled: bool,
-  auto_pull_on_startup: bool,
-  auto_push_interval_mins: u16,
-  auto_include_proxy: bool,
-) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以配置 WebDAV 自动同步".to_string());
-  }
-  mgr
-    .update_webdav_auto_sync(
-      &app,
-      &url,
-      &username,
-      &password,
-      filename.as_deref(),
-      &sync_passphrase,
-      auto_sync_enabled,
-      auto_pull_on_startup,
-      auto_push_interval_mins,
-      auto_include_proxy,
-    )
-    .await
-}
 
 #[tauri::command]
 async fn export_sync_bundle(
@@ -1383,81 +1349,8 @@ async fn pull_cloud_sync(
     .await
 }
 
-#[tauri::command]
-async fn test_webdav_sync(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  url: String,
-  username: String,
-  password: String,
-  filename: Option<String>,
-) -> Result<WebDavTestResult, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以测试 WebDAV 同步".to_string());
-  }
-  mgr
-    .test_webdav_sync(&app, url, username, password, filename)
-    .await
-}
 
-#[tauri::command]
-async fn push_webdav_sync(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  url: String,
-  username: String,
-  password: String,
-  filename: Option<String>,
-  passphrase: String,
-  include_proxy: Option<bool>,
-  account_keys: Option<Vec<String>>,
-) -> Result<WebDavPushResult, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以上传 WebDAV 同步".to_string());
-  }
-  mgr
-    .push_webdav_sync(
-      &app,
-      url,
-      username,
-      password,
-      filename,
-      passphrase,
-      include_proxy.unwrap_or(false),
-      account_keys,
-    )
-    .await
-}
 
-#[tauri::command]
-async fn pull_webdav_sync(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  url: String,
-  username: String,
-  password: String,
-  filename: Option<String>,
-  passphrase: String,
-  include_proxy: Option<bool>,
-) -> Result<ImportSyncBundleResponse, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以拉取 WebDAV 同步".to_string());
-  }
-  mgr
-    .pull_webdav_sync(
-      &app,
-      url,
-      username,
-      password,
-      filename,
-      passphrase,
-      include_proxy.unwrap_or(false),
-    )
-    .await
-}
 
 #[tauri::command]
 async fn select_group_chat(
@@ -2289,7 +2182,6 @@ pub fn run() {
       add_web_preset_provider,
       poll_mobile_oauth_callback,
       delete_custom_provider,
-      update_webdav_auto_sync,
       update_cloud_sync_config,
       export_cloud_sync_config_qr,
       import_cloud_sync_config_uri,
@@ -2331,9 +2223,6 @@ pub fn run() {
       stop_lan_sync_share,
       pull_lan_sync_share,
       scan_sync_qr_code,
-      test_webdav_sync,
-      push_webdav_sync,
-      pull_webdav_sync,
       test_cloud_sync,
       push_cloud_sync,
       pull_cloud_sync,

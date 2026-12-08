@@ -88,6 +88,10 @@ pub enum MobileSessionEvent {
     url: Option<String>,
   },
   #[serde(rename_all = "camelCase")]
+  Notice {
+    reason: String,
+  },
+  #[serde(rename_all = "camelCase")]
   OAuthCallback {
     url: String,
   },

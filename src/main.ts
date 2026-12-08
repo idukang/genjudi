@@ -10,6 +10,7 @@ import {
 import {
   ADDABLE_WEB_PRESETS,
   WEB_AI_PRESETS,
+  WEB_PRESET_MOBILE_LOGIN_LABELS,
   WEB_PRESET_REGION_LABELS,
   webPresetByName,
   webPresetsByRegion,
@@ -3475,6 +3476,31 @@ function isMobilePlatform(platform: ManagerSnapshot["platform"] | undefined): bo
   return platform === "android" || platform === "ios";
 }
 
+/** 走原生协议通道的内置账号：手机端与桌面端都能自动执行。 */
+const PROTOCOL_PROVIDER_IDS = new Set<string>(["cue", "xiaodou", "dot", "hark", "muse"]);
+
+function isProtocolExecutableMember(state: ManagerSnapshot, key: AccountKey): boolean {
+  if (!PROTOCOL_PROVIDER_IDS.has(key.providerId)) return false;
+  if (key.providerId === "cue" || key.providerId === "xiaodou") return true;
+  const acc = findAccountRecord(state, key);
+  if (!acc) return false;
+  return Boolean(acc.lightweightChat) || (state.settings.enableProtocolTransport ?? true);
+}
+
+/** 手机端能否自动执行该成员的回合：API 成员或协议账号。网页账号仅桌面可用。 */
+function isMobileExecutableMember(state: ManagerSnapshot, key: AccountKey): boolean {
+  const meta = resolveMemberMeta(state, key);
+  if (meta.isExternal) return meta.ext?.kind === "openai_api";
+  return isProtocolExecutableMember(state, key);
+}
+
+function mobileExecutableGroupMembers(state: ManagerSnapshot, group: GroupChatRecord): AccountKey[] {
+  return group.members.filter((m) => {
+    const meta = resolveMemberMeta(state, m);
+    return !meta.loggedOut && isMobileExecutableMember(state, m);
+  });
+}
+
 function syncViewModeFromSnapshot(state: ManagerSnapshot | null): void {
   if (!state) return;
   if (isMobilePlatform(state.platform)) {
@@ -3727,6 +3753,8 @@ function renderWebPresetRow(
     }
   })();
   const note = getLanguage() === "en" ? preset.noteEn : preset.noteZh;
+  const loginLabel =
+    WEB_PRESET_MOBILE_LOGIN_LABELS[preset.mobileLogin][getLanguage() === "en" ? "en" : "zh"];
   const actionLabel = isReserved
     ? t("预留")
     : existingProviderId
@@ -3745,7 +3773,7 @@ function renderWebPresetRow(
     <button class="web-preset-row ${isReserved ? "reserved" : ""} ${hintOpen ? "hint-open" : ""}" ${attr} type="button" ${adding ? "disabled" : ""}>
       ${renderWebPresetSvg(preset, "lg")}
       <span class="web-preset-meta">
-        <span class="web-preset-name">${escapeHtml(preset.name)}${isReserved ? `<span class="web-preset-tag">${tHtml("预留占位")}</span>` : ""}</span>
+        <span class="web-preset-name">${escapeHtml(preset.name)}${isReserved ? `<span class="web-preset-tag">${tHtml("预留占位")}</span>` : `<span class="web-preset-login-pill" title="${tHtml("安卓内嵌网页里可用的登录方式")}">${escapeHtml(loginLabel)}</span>`}</span>
         <span class="web-preset-sub">${escapeHtml(domain ? `${domain} · ${note}` : note)}</span>
       </span>
       <span class="web-preset-action ${existingProviderId ? "existing" : ""}">${escapeHtml(actionLabel)}</span>
@@ -4730,11 +4758,13 @@ function orchestrationMemberPool(state: ManagerSnapshot, group: GroupChatRecord)
   const mobile = isMobilePlatform(state.platform);
   const available = group.members.filter((m) => {
     const meta = resolveMemberMeta(state, m);
-    if (mobile && !meta.isExternal) return false;
+    if (mobile && !isMobileExecutableMember(state, m)) return false;
     return !meta.loggedOut;
   });
   if (available.length > 0) return available;
-  if (mobile) return group.members.filter((m) => resolveMemberMeta(state, m).isExternal);
+  if (mobile) {
+    return group.members.filter((m) => isMobileExecutableMember(state, m));
+  }
   return group.members;
 }
 
@@ -4849,6 +4879,12 @@ function renderGroupOrchestrationModal(state: ManagerSnapshot): string {
   const saving = Boolean(m.saving);
   const presets = rolePresetCatalog(state);
   const pool = orchestrationMemberPool(state, group);
+  const mobile = isMobilePlatform(state.platform);
+  const blockedSteps = mobile
+    ? m.steps.filter((step) => !isMobileExecutableMember(state, step.member))
+    : [];
+  const mobileBlocksStart = mobile && (pool.length === 0 || blockedSteps.length > 0);
+  const stepMemberInPool = (key: AccountKey) => pool.some((p) => sameAccountKey(p, key));
   const templates = [...builtinOrgTemplates(), ...(state.orgTemplates ?? [])];
   const stepLabelFor = (idx: number, total: number) => {
     if (m.mode === "cross_review") {
@@ -4857,14 +4893,20 @@ function renderGroupOrchestrationModal(state: ManagerSnapshot): string {
     return t("步骤 {0}", idx + 1);
   };
 
-  const memberOptions = (selected: AccountKey) =>
-    pool
-      .map((key) => {
-        const meta = resolveMemberMeta(state, key);
-        const selectedAttr = sameAccountKey(key, selected) ? "selected" : "";
-        return `<option value="${escapeHtml(key.providerId)}|${escapeHtml(key.uuid)}" ${selectedAttr}>${escapeHtml(meta.alias)} · ${escapeHtml(meta.providerShort)}</option>`;
-      })
-      .join("");
+  const memberOptions = (selected: AccountKey) => {
+    const options = pool.map((key) => {
+      const meta = resolveMemberMeta(state, key);
+      const selectedAttr = sameAccountKey(key, selected) ? "selected" : "";
+      return `<option value="${escapeHtml(key.providerId)}|${escapeHtml(key.uuid)}" ${selectedAttr}>${escapeHtml(meta.alias)} · ${escapeHtml(meta.providerShort)}</option>`;
+    });
+    if (!stepMemberInPool(selected)) {
+      const meta = resolveMemberMeta(state, selected);
+      options.unshift(
+        `<option value="${escapeHtml(selected.providerId)}|${escapeHtml(selected.uuid)}" selected>${escapeHtml(meta.alias)} · ${escapeHtml(meta.providerShort)}（${tHtml("仅桌面可执行")}）</option>`
+      );
+    }
+    return options.join("");
+  };
 
   const presetOptions = (current: string) =>
     [
@@ -5010,6 +5052,21 @@ function renderGroupOrchestrationModal(state: ManagerSnapshot): string {
 
   const flowTabHtml = `
     <div class="modal-desc">${tHtml("选好公司岗位，把同一任务交给多个 AI 按组织构架协同：执行层动手，审核层挑错，决策层拍板。")}</div>
+    ${
+      mobileBlocksStart
+        ? `<div class="mobile-cap-banner" role="status">
+            <div class="mobile-cap-title">${tHtml("手机端只能自动执行 API 成员与协议账号")}</div>
+            <div class="mobile-cap-desc">${
+              pool.length === 0
+                ? tHtml("本群还没有可自动执行的成员。网页账号只能单独打开对话，不会参与接力。")
+                : tHtml("第 {0} 步选了网页账号「{1}」，手机端无法自动执行。请换成可执行成员，或到桌面版运行本流程。", blockedSteps.map((s) => m.steps.indexOf(s) + 1).join("、"), escapeHtml(blockedSteps.map((s) => resolveMemberMeta(state, s.member).alias).join("、")))
+            }</div>
+            <div class="mobile-cap-actions">
+              <button class="btn primary" data-open-ext-agents-banner="1" type="button">${tHtml("添加 API 成员")}</button>
+            </div>
+          </div>`
+        : ""
+    }
     <div class="orch-mode-row">
       <button class="orch-mode-card ${m.mode === "pipeline" ? "active" : ""}" data-orch-mode="pipeline" type="button" ${saving ? "disabled" : ""}>
         <span class="orch-mode-title">${tHtml("接力流水线")}</span>
@@ -5075,7 +5132,7 @@ function renderGroupOrchestrationModal(state: ManagerSnapshot): string {
       : `
         <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
         <button id="modal-orch-save-template-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("保存为组织模板")}</button>
-        <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("启动中…") : t("开始协同")}</button>
+        <button id="modal-confirm-btn" class="btn primary" type="button" ${saving || mobileBlocksStart ? "disabled" : ""}>${saving ? t("启动中…") : t("开始协同")}</button>
       `;
 
   return `
@@ -6438,12 +6495,19 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="pool-tabs-row">
             ${pools
               .map((p) => {
-                const cnt = p.proxies.length + (p.subscriptionNodes ?? []).filter((n) => n.enabled).length;
+                const cnt = isDesktop
+                  ? p.proxies.length + (p.subscriptionNodes ?? []).filter((n) => n.enabled).length
+                  : p.proxies.length;
                 return `<button class="pool-tab-btn ${ppModal.poolId === p.id ? "active" : ""}" data-select-pool="${escapeHtml(p.id)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(p.name)} <span>(${cnt})</span></button>`;
               })
               .join("")}
             <button id="pool-new-tab-btn" class="pool-tab-btn ${!ppModal.poolId ? "active" : ""}" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 新建池")}</button>
           </div>
+          ${
+            !isDesktop
+              ? `<div class="pool-mobile-cap-note" role="note">${tHtml("订阅节点与自动测速仅桌面端支持；手机端只用手填 HTTP / SOCKS5 节点，带账号密码的代理在安卓内嵌浏览器里不生效（会直连）。")}</div>`
+              : ""
+          }
           <div class="proxy-pool-grid">
             <div class="proxy-pool-col">
               <label class="modal-desc" for="pool-name-input">${tHtml("代理池名称")}</label>
@@ -6458,7 +6522,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                           <button class="pool-source-tab ${activeTab === "manual" ? "active" : ""}" data-pool-source-tab="manual" type="button" role="tab" aria-selected="${activeTab === "manual"}" ${busyPool ? "disabled" : ""}>${tHtml("手动节点")} <span id="pool-manual-count">(${manualCount})</span></button>
                         </div>
                       `
-                      : `<span class="modal-desc">${tHtml("手动节点列表（HTTP / SOCKS5）")}</span>`
+                      : `<span class="modal-desc">${tHtml("手动节点列表（HTTP / SOCKS5，无账号密码）")}</span>`
                   }
                   <button id="pool-test-btn" class="btn mini-test-btn" type="button" title="${escapeHtml(t("按「{0}」入口真实测速", testTargetShortName))}" ${busyPool ? "disabled" : ""}>${testing ? t("测速中...") : t("测速")}</button>
                 </div>
@@ -6507,7 +6571,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       }
                     `
                     : `
-                      <textarea id="pool-proxies-input" class="modal-input pool-textarea" rows="4" placeholder="http://{account}:TOKEN@127.0.0.1:2260&#10;http://127.0.0.1:17891-17895&#10;socks5://user:pass@1.2.3.4:1080" spellcheck="false" ${saving ? "disabled" : ""}>${escapeHtml(ppModal.proxiesDraft)}</textarea>
+                      <textarea id="pool-proxies-input" class="modal-input pool-textarea" rows="4" placeholder="http://127.0.0.1:7890&#10;socks5://1.2.3.4:1080" spellcheck="false" ${saving ? "disabled" : ""}>${escapeHtml(ppModal.proxiesDraft)}</textarea>
+                      ${
+                        !isDesktop && /@/.test(ppModal.proxiesDraft)
+                          ? `<div class="modal-hint text-warn">${tHtml("带账号密码的代理在安卓内嵌浏览器里不生效（会直连）")}</div>`
+                          : ""
+                      }
                       ${
                         ppModal.testResults && ppModal.testResults.length > 0
                           ? `<div class="pool-test-list">
@@ -7041,6 +7110,7 @@ function renderAccountRowHtml(
           <div class="account-alias-row">
             <span class="account-alias" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
             ${proxyBadgeHtml}
+            ${isMobile && !isMobileExecutableMember(state, { providerId: acc.providerId, uuid: acc.uuid }) ? `<span class="proxy-badge web-only-pill" title="${tHtml("未登录账号可单独打开网页对话；暂不参与手机端自动接力")}">${tHtml("仅网页对话")}</span>` : ""}
             ${(acc.providerId === "hark" || acc.providerId === "muse" || acc.providerId === "dot") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="${tHtml("已开启原生轻量单聊")}">${tHtml("轻量")}</span>` : ""}
             ${shortcutHint}
             ${timezoneBadgeHtml}
@@ -9861,6 +9931,21 @@ function renderComparePanel(state: ManagerSnapshot, group: GroupChatRecord): str
   `;
 }
 
+function renderMobileGroupCapabilityBanner(state: ManagerSnapshot, group: GroupChatRecord): string {
+  if (!isMobilePlatform(state.platform)) return "";
+  if (group.members.length === 0) return "";
+  if (mobileExecutableGroupMembers(state, group).length > 0) return "";
+  return `
+    <div class="mobile-cap-banner" role="status">
+      <div class="mobile-cap-title">${tHtml("手机端暂无可自动执行的成员")}</div>
+      <div class="mobile-cap-desc">${tHtml("群里的 {0} 个网页账号只能单独打开对话，不能自动接力。添加一个免费 API 成员（Gemini / Groq / OpenRouter / DeepSeek 等），或加入 Cue / 小豆 / Dot / Hark / Muse 协议账号，即可群聊与协同。", group.members.length)}</div>
+      <div class="mobile-cap-actions">
+        <button class="btn primary" data-open-ext-agents-banner="1" type="button">${tHtml("添加 API 成员")}</button>
+      </div>
+    </div>
+  `;
+}
+
 function renderGroupRightStage(state: ManagerSnapshot): string {
   const activeGroup = state.activeGroupId
     ? state.groupChats.find((g) => g.id === state.activeGroupId)
@@ -10346,6 +10431,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         : ""}
       ${renderOrchestrationPanel(state, activeGroup)}
       ${renderComparePanel(state, activeGroup)}
+      ${isMobile ? renderMobileGroupCapabilityBanner(state, activeGroup) : ""}
       <div class="group-messages" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${msgsHtml}</div>
       <div class="group-composer ${!isMobile ? "wx-group-composer" : ""}">
         ${
@@ -11354,6 +11440,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document
     .querySelector("#open-external-agents-from-group-btn")
     ?.addEventListener("click", handleOpenExternalAgents);
+  document
+    .querySelectorAll<HTMLElement>("[data-open-ext-agents-banner]")
+    .forEach((btn) => btn.addEventListener("click", handleOpenExternalAgents));
 
   document.querySelectorAll<HTMLElement>("[data-open-ext-agent-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {

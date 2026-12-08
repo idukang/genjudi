@@ -118,6 +118,7 @@ class AccountWebActivity : AppCompatActivity() {
     private var lastDownloadedMime: String = "*/*"
     private var lastDownloadedFallbackDir: File? = null
     private var proxyOverrideApplied: Boolean = false
+    private var lastBlockedSchemeUrl: String? = null
 
     private data class BlobInitMeta(
         val generation: Long,
@@ -1528,6 +1529,7 @@ class AccountWebActivity : AppCompatActivity() {
                 ): Boolean {
                     val scheme = request.url?.scheme?.lowercase() ?: ""
                     if (scheme !in setOf("http", "https", "about", "blob", "data")) {
+                        request.url?.let { handleUnsupportedScheme(spec, it, isPopup = false) }
                         return true
                     }
                     if (!request.isForMainFrame) {
@@ -1715,6 +1717,73 @@ class AccountWebActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 非 http(s) 跳转（微信/QQ 扫码、mailto 魔法链接、intent:// 等）在安卓内嵌
+     * 浏览器里不能直接打开。以前是静默吞掉，用户只看到「点了没反应」；
+     * 现在明确告诉用户原因，并把链接复制到剪贴板，方便到对应 App / 系统浏览器继续。
+     */
+    private fun handleUnsupportedScheme(spec: AndroidAccountSessionSpec, uri: Uri, isPopup: Boolean) {
+        if (isPopup) destroyPopupWebView()
+        if (currentSpec !== spec) return
+        val raw = uri.toString()
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        val reason = when (scheme) {
+            "mailto" -> AccountSessionLanguage.text(
+                "邮件链接需要在系统邮件 App 中打开（已复制链接）。也可以改用「邮箱验证码」登录。",
+                "Mail links open in your email app (link copied). Email code sign-in also works.",
+            )
+            "weixin", "weixinbridge", "wechat" -> AccountSessionLanguage.text(
+                "微信扫码 / 微信内授权需要在微信 App 里完成（链接已复制）。可以改用手机号验证码登录，或在桌面版微信里扫码。",
+                "WeChat QR / in-app authorization needs the WeChat app (link copied). Phone code sign-in also works.",
+            )
+            "qq", "mqq", "mqqapi", "mqqwpa" -> AccountSessionLanguage.text(
+                "QQ 授权需要在 QQ App 里完成（链接已复制）。可以改用手机号验证码登录。",
+                "QQ authorization needs the QQ app (link copied). Phone code sign-in also works.",
+            )
+            "tel" -> AccountSessionLanguage.text(
+                "电话拨号已拦截（链接已复制），请在系统拨号器中手动输入。",
+                "Phone dialing was blocked (link copied). Dial it manually in the system dialer.",
+            )
+            "intent" -> AccountSessionLanguage.text(
+                "此跳转需要由系统 App 处理（链接已复制），App 内嵌入式浏览器不能直接打开。",
+                "This jump must be handled by a system app (link copied); embedded WebViews cannot open it.",
+            )
+            else -> AccountSessionLanguage.text(
+                "此跳转（$scheme://）需要在系统浏览器或对应 App 中打开（链接已复制）。",
+                "This jump ($scheme://) must open in the system browser or its app (link copied).",
+            )
+        }
+        copyToClipboardQuietly(raw)
+        AccountSessionCoordinator.emitNotice(reason)
+        showBlockedJumpDialog(reason, raw)
+    }
+
+    private fun copyToClipboardQuietly(text: String) {
+        runCatching {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            cm?.setPrimaryClip(android.content.ClipData.newPlainText("link", text))
+        }
+    }
+
+    private fun showBlockedJumpDialog(reason: String, url: String) {
+        if (isFinishing || isDestroyed) return
+        if (url == lastBlockedSchemeUrl) return
+        lastBlockedSchemeUrl = url
+        runCatching {
+            val builder = android.app.AlertDialog.Builder(this)
+                .setTitle(AccountSessionLanguage.text("需要外部 App / 浏览器", "External app required"))
+                .setMessage(reason)
+                .setPositiveButton(AccountSessionLanguage.text("复制链接", "Copy link")) { _, _ ->
+                    copyToClipboardQuietly(url)
+                    AccountSessionCoordinator.emitNotice(
+                        AccountSessionLanguage.text("链接已复制", "Link copied"),
+                    )
+                }
+                .setNegativeButton(AccountSessionLanguage.text("关闭", "Close"), null)
+            builder.show()
+        }
+    }
+
     private fun isSupportedAndroidProxyRule(rule: String): Boolean {
         if (rule.isEmpty() || rule.any { it.isWhitespace() } || rule.contains('@')) {
             return false
@@ -1729,7 +1798,20 @@ class AccountWebActivity : AppCompatActivity() {
 
     private fun applyAndroidProxyIfNeeded(proxyUrl: String?, onReady: () -> Unit) {
         val cleaned = proxyUrl?.trim()?.trimEnd('/').orEmpty()
+        if (cleaned.isEmpty()) {
+            if (proxyOverrideApplied) {
+                clearAndroidProxyOverride()
+            }
+            onReady()
+            return
+        }
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            AccountSessionCoordinator.emitNotice(
+                AccountSessionLanguage.text(
+                    "当前系统 WebView 不支持按账号代理，此账号将直连网络",
+                    "This system WebView cannot apply per-account proxies; this account will connect directly.",
+                ),
+            )
             onReady()
             return
         }
@@ -1746,11 +1828,19 @@ class AccountWebActivity : AppCompatActivity() {
                     .build()
                 proxyOverrideApplied = true
                 ProxyController.getInstance().setProxyOverride(cfg, executor) { onReady() }
-            } else if (proxyOverrideApplied) {
-                proxyOverrideApplied = false
-                ProxyController.getInstance().clearProxyOverride(executor) { onReady() }
             } else {
-                onReady()
+                if (proxyOverrideApplied) {
+                    proxyOverrideApplied = false
+                    ProxyController.getInstance().clearProxyOverride(executor) { onReady() }
+                } else {
+                    onReady()
+                }
+                AccountSessionCoordinator.emitNotice(
+                    AccountSessionLanguage.text(
+                        "此账号的代理带账号密码或不是 HTTP/SOCKS 格式，安卓内嵌浏览器不支持，已改为直连；如需代理请换用无认证的 http:// 或 socks5:// 地址",
+                        "This account's proxy needs auth or is not HTTP/SOCKS, which Android WebView cannot use. It connects directly; use an unauthenticated http:// or socks5:// proxy instead.",
+                    ),
+                )
             }
         } catch (_: Throwable) {
             proxyOverrideApplied = false
@@ -1811,6 +1901,7 @@ class AccountWebActivity : AppCompatActivity() {
             ): Boolean {
                 val scheme = request.url?.scheme?.lowercase() ?: ""
                 if (scheme !in setOf("http", "https", "about", "blob", "data")) {
+                    request.url?.let { handleUnsupportedScheme(spec, it, isPopup = true) }
                     return true
                 }
                 if (!request.isForMainFrame) {
@@ -2252,15 +2343,28 @@ class AccountWebActivity : AppCompatActivity() {
         }
         if (AccountSessionCoordinator.isGoogleOAuthHost(uri) && !spec.allowedHosts.any { it == "*" }) {
             if (isPopup) destroyPopupWebView()
-            AccountSessionCoordinator.emitExternalAuthUnavailable(
-                spec.switchSeq,
-                spec.viewInstanceId,
+            val googleOnly = spec.allowedHosts.any { it.equals("accounts.google.com", ignoreCase = true) }
+            val reason = if (googleOnly) {
+                AccountSessionLanguage.text(
+                    "此平台只支持 Google 登录；安卓内嵌浏览器不能完成 Google 授权。请点「复制链接」到系统浏览器登录，或在桌面版登录后导出 Cookie 导入。",
+                    "This site only supports Google sign-in, which Android blocks inside embedded WebViews. Copy the link into your system browser, or import cookies from a desktop sign-in.",
+                )
+            } else {
                 AccountSessionLanguage.text(
                     "Google OAuth 按政策需使用系统浏览器，请使用邮箱/手机号登录，或在账号设置中通过「导入 Cookie」载入登录态",
                     "Google OAuth requires the system browser. Sign in with email/phone or import cookies in Account Settings.",
-                ),
+                )
+            }
+            AccountSessionCoordinator.emitExternalAuthUnavailable(
+                spec.switchSeq,
+                spec.viewInstanceId,
+                reason,
                 raw,
             )
+            val nativeAuthProvider = spec.providerId == "cue" || spec.providerId == "hark" || spec.providerId == "muse"
+            if (!nativeAuthProvider) {
+                showBlockedJumpDialog(reason, raw)
+            }
             return true
         }
         if (shouldInterceptUrlAsDownload(uri, isRedirect)) {

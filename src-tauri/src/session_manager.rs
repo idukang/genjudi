@@ -4618,6 +4618,8 @@ struct PendingCueLoginState {
       Option<tokio::sync::oneshot::Sender<Result<ManagerSnapshot, String>>>,
     ),
   >,
+  /// 仅作历史兼容保留：新逻辑不再用它回落归属（安全修复 P0-9）。
+  #[allow(dead_code)]
   latest_uuid: Option<String>,
   #[cfg(desktop)]
   last_browser_open: Option<(String, u64)>,
@@ -4908,7 +4910,21 @@ pub struct SessionManager {
 impl SessionManager {
   pub fn new(app_data_dir: PathBuf) -> Self {
     let store_path = app_data_dir.join("accounts.json");
-    let loaded = load_or_migrate_store(&store_path);
+    let mut loaded = load_or_migrate_store(&store_path);
+    // 回收上一次进程残留的「执行中」协同：否则该群会永远提示「已有协同正在执行」。
+    let recovered_runs = crate::storage::recover_orphan_orchestration_runs(&mut loaded.store);
+    let startup_notice = if recovered_runs > 0 {
+      let msg = format!(
+        "有 {recovered_runs} 个协同因 App 上次被关闭而中断，已自动暂停；打开对应群聊点「继续」即可从中断处恢复"
+      );
+      let _ = save_store_atomic(&store_path, &loaded.store);
+      Some(match loaded.startup_notice.take() {
+        Some(prev) if !prev.trim().is_empty() => format!("{prev}\n{msg}"),
+        _ => msg,
+      })
+    } else {
+      loaded.startup_notice.take()
+    };
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
     let initial_minimize = loaded.store.settings.minimize_to_tray;
     let initial_auto_approve = loaded.store.settings.auto_approve;
@@ -4985,7 +5001,7 @@ impl SessionManager {
         dot_oauth_authorize_url: None,
         xiaodou_pending_clear: HashSet::new(),
         xiaodou_sms_pre_cookies: HashMap::new(),
-        notice: loaded.startup_notice,
+        notice: startup_notice,
         modal_active: false,
         desktop_drawer_open: false,
         desktop_left_pane_width: LEFT_PANE_WIDTH,
@@ -8668,16 +8684,9 @@ impl SessionManager {
     }
 
     // Android 上同一个回调可能同时经事件通道与 pending 轮询到达，按 URL + 时间窗去重。
+    // 去重放到 nonce 校验之后：先确认归属，再记「已处理」，避免归属判定失败后
+    // 正确的重投在 120 秒窗口内被吞掉。
     let now = now_ms();
-    {
-      let mut state = self.cue_login_state.lock().unwrap();
-      if let Some((prev, prev_ms)) = state.last_handled_callback.as_ref() {
-        if prev.as_str() == callback_url && now.saturating_sub(*prev_ms) < 120_000 {
-          return;
-        }
-      }
-      state.last_handled_callback = Some((callback_url.to_string(), now));
-    }
 
     let parsed_nonce = crate::cue_callback::cue_callback_params(callback_url)
       .ok()
@@ -8689,36 +8698,55 @@ impl SessionManager {
           .map(|(_, v)| v.clone())
       });
 
+    // 安全底线：cue:// 回调必须携带并命中本次待授权账号的 nonce。
+    // 旧实现 nonce 对不上时回落到「最近一个 Cue 账号」，配合 exported=true 的
+    // intent-filter，本机任意 App 都能注入一条 cue://…?token=… 把攻击者的
+    // 会话登进用户账号。这里不再回落，缺失或不匹配一律拒绝。
+    let Some(nonce) = parsed_nonce else {
+      self.reject_cue_callback(
+        app,
+        None,
+        "Cue 登录回调缺少 nonce，已拒绝（请从本 App 重新发起授权）",
+      )
+      .await;
+      return;
+    };
+
     let (target_uuid, waiter) = {
       let mut state = self.cue_login_state.lock().unwrap();
-      if let Some(ref nonce) = parsed_nonce {
-        if let Some((uuid, tx_opt)) = state.nonces.get_mut(nonce) {
-          (Some(uuid.clone()), tx_opt.take())
-        } else {
-          (state.latest_uuid.clone(), None)
-        }
-      } else {
-        (state.latest_uuid.clone(), None)
+      match state.nonces.get_mut(&nonce) {
+        Some((uuid, tx_opt)) => (Some(uuid.clone()), tx_opt.take()),
+        None => (None, None),
       }
     };
 
     let target_uuid = match target_uuid {
       Some(u) => u,
       None => {
-        let locked = self.inner.lock().await;
-        match locked
-          .store
-          .accounts
-          .iter()
-          .find(|a| a.provider_id.is_cue() && a.auth_state != AuthState::Authenticated)
-          .or_else(|| locked.store.accounts.iter().find(|a| a.provider_id.is_cue()))
-          .map(|a| a.uuid.clone())
-        {
-          Some(u) => u,
-          None => return,
-        }
+        self
+          .reject_cue_callback(
+            app,
+            None,
+            "Cue 登录回调 nonce 与本次待授权账号不匹配，已拒绝（请重新发起授权）",
+          )
+          .await;
+        return;
       }
     };
+
+    // nonce 已确认归属，此时才记入去重表。
+    {
+      let mut state = self.cue_login_state.lock().unwrap();
+      if let Some((prev, prev_ms)) = state.last_handled_callback.as_ref() {
+        if prev.as_str() == callback_url && now.saturating_sub(*prev_ms) < 120_000 {
+          if let Some(tx) = waiter {
+            let _ = tx.send(Err("重复的 Cue 登录回调已忽略".to_string()));
+          }
+          return;
+        }
+      }
+      state.last_handled_callback = Some((callback_url.to_string(), now));
+    }
 
     let res = match crate::protocol_cue::extract_cue_callback_token(callback_url, None) {
       Ok(token) => self.apply_cue_token_and_verify(app, &target_uuid, &token).await,
@@ -8728,6 +8756,26 @@ impl SessionManager {
     platform::focus_main_window(app);
 
     if let Err(ref err_msg) = res {
+      let classified = if [
+        "超时",
+        "timed out",
+        "timeout",
+        "连接",
+        "connect",
+        "网络",
+        "代理",
+        "proxy",
+        "TLS",
+        "SSL",
+        "DNS",
+      ]
+      .iter()
+      .any(|hint| err_msg.contains(hint))
+      {
+        format!("网络或代理失败：{err_msg}")
+      } else {
+        format!("已收到 Cue 回调但校验失败：{err_msg}")
+      };
       let key = AccountKey {
         provider_id: ProviderId::cue(),
         uuid: target_uuid.clone(),
@@ -8737,13 +8785,21 @@ impl SessionManager {
         if locked.cue_browser_waiting_uuid.as_deref() == Some(target_uuid.as_str()) {
           locked.cue_browser_waiting_uuid = None;
         }
-        locked.account_page_errors.insert(key, err_msg.clone());
-        locked.notice = Some(format!("Cue 登录回调失败：{err_msg}"));
+        locked.account_page_errors.insert(key, classified.clone());
+        locked.notice = Some(format!("Cue 登录回调失败：{classified}"));
         Self::snapshot_from_locked(&locked)
       };
       self.emit_snapshot(app, &snap);
     } else {
-      // 成功后确认一次前台提示，避免界面停在“等待浏览器授权”。
+      // 成功后确认一次前台提示，避免界面停在“等待浏览器授权”；
+      // 同时清掉本次 nonce 与去重记录，避免同一账号重复授权时被旧 nonce 干扰。
+      {
+        let mut state = self.cue_login_state.lock().unwrap();
+        state.nonces.remove(&nonce);
+        #[cfg(desktop)]
+        state.last_oauth_urls.remove(&target_uuid);
+        state.last_handled_callback = None;
+      }
       let snap = {
         let mut locked = self.inner.lock().await;
         if locked.cue_browser_waiting_uuid.as_deref() == Some(target_uuid.as_str()) {
@@ -8757,6 +8813,27 @@ impl SessionManager {
     if let Some(tx) = waiter {
       let _ = tx.send(res);
     }
+  }
+
+  /// 拒绝一条无法归属到待授权账号的 Cue 回调，并把原因明确告诉界面。
+  #[cfg(any(desktop, target_os = "android"))]
+  async fn reject_cue_callback(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    uuid: Option<&str>,
+    reason: &str,
+  ) {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if let Some(uuid) = uuid {
+        if locked.cue_browser_waiting_uuid.as_deref() == Some(uuid) {
+          locked.cue_browser_waiting_uuid = None;
+        }
+      }
+      locked.notice = Some(reason.to_string());
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
   }
 
   /// 领取出 Android 侧暂存的 OAuth 回调并处理（事件通道丢单时的兜底路径）。
@@ -15575,146 +15652,9 @@ impl SessionManager {
     Ok(snap)
   }
 
-  pub async fn test_webdav_sync(
-    &self,
-    app: &AppHandle,
-    url: String,
-    username: String,
-    password: String,
-    filename: Option<String>,
-  ) -> Result<crate::sync_bundle::WebDavTestResult, String> {
-    let res = crate::sync_bundle::test_webdav_connection(
-      app,
-      &url,
-      &username,
-      &password,
-      filename.as_deref(),
-    )
-    .await?;
-    let cfg = crate::sync_bundle::CloudSyncRequestConfig {
-      provider: CloudSyncProvider::Webdav,
-      url,
-      username,
-      password,
-      filename,
-      auth_header_name: String::new(),
-      auth_token: String::new(),
-      gist_id: String::new(),
-      slot_id: "default".to_string(),
-    };
-    let _ = self
-      .persist_cloud_sync_config(app, &cfg, None, None, None, Some("WebDAV 连接测试通过"))
-      .await;
-    Ok(res)
-  }
 
-  #[allow(clippy::too_many_arguments)]
-  pub async fn push_webdav_sync(
-    &self,
-    app: &AppHandle,
-    url: String,
-    username: String,
-    password: String,
-    filename: Option<String>,
-    passphrase: String,
-    include_proxy: bool,
-    account_keys: Option<Vec<String>>,
-  ) -> Result<crate::sync_bundle::WebDavPushResult, String> {
-    let cfg = crate::sync_bundle::CloudSyncRequestConfig {
-      provider: CloudSyncProvider::Webdav,
-      url,
-      username,
-      password,
-      filename,
-      auth_header_name: String::new(),
-      auth_token: String::new(),
-      gist_id: String::new(),
-      slot_id: "default".to_string(),
-    };
-    let res = self
-      .push_cloud_sync(app, cfg, passphrase, include_proxy, account_keys)
-      .await?;
-    Ok(crate::sync_bundle::WebDavPushResult {
-      remote_url: res.remote_url,
-      account_count: res.account_count,
-      cookie_account_count: res.cookie_account_count,
-      size_bytes: res.size_bytes,
-    })
-  }
 
-  #[allow(clippy::too_many_arguments)]
-  pub async fn pull_webdav_sync(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    url: String,
-    username: String,
-    password: String,
-    filename: Option<String>,
-    passphrase: String,
-    include_proxy: bool,
-  ) -> Result<ImportSyncBundleResponse, String> {
-    let cfg = crate::sync_bundle::CloudSyncRequestConfig {
-      provider: CloudSyncProvider::Webdav,
-      url,
-      username,
-      password,
-      filename,
-      auth_header_name: String::new(),
-      auth_token: String::new(),
-      gist_id: String::new(),
-      slot_id: "default".to_string(),
-    };
-    self
-      .pull_cloud_sync(app, cfg, passphrase, include_proxy)
-      .await
-  }
 
-  #[allow(clippy::too_many_arguments)]
-  pub async fn update_webdav_auto_sync(
-    &self,
-    app: &AppHandle,
-    url: &str,
-    username: &str,
-    password: &str,
-    filename: Option<&str>,
-    sync_passphrase: &str,
-    auto_sync_enabled: bool,
-    auto_pull_on_startup: bool,
-    auto_push_interval_mins: u16,
-    auto_include_proxy: bool,
-  ) -> Result<ManagerSnapshot, String> {
-    let (push_on_auth, pull_on_resume) = {
-      let locked = self.inner.lock().await;
-      (
-        locked.store.settings.webdav.auto_push_on_auth,
-        locked.store.settings.webdav.auto_pull_on_resume,
-      )
-    };
-    let cfg = crate::sync_bundle::CloudSyncRequestConfig {
-      provider: CloudSyncProvider::Webdav,
-      url: url.to_string(),
-      username: username.to_string(),
-      password: password.to_string(),
-      filename: filename.map(ToString::to_string),
-      auth_header_name: String::new(),
-      auth_token: String::new(),
-      gist_id: String::new(),
-      slot_id: "default".to_string(),
-    };
-    self
-      .update_cloud_sync_config(
-        app,
-        cfg,
-        sync_passphrase,
-        auto_sync_enabled,
-        auto_pull_on_startup,
-        push_on_auth,
-        pull_on_resume,
-        auto_push_interval_mins,
-        auto_include_proxy,
-      )
-      .await
-  }
 
   async fn update_webdav_sync_meta(
     &self,
@@ -19144,6 +19084,14 @@ impl SessionManager {
           self.emit_snapshot(app, &snap);
         }
       }
+      MobileSessionEvent::Notice { reason } => {
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          locked.notice = Some(reason);
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+      }
       MobileSessionEvent::OAuthCallback { url } => {
         let trimmed = url.trim().to_string();
         if let Some(payload) = crate::protocol_hark::parse_hark_callback_url(&trimmed) {
@@ -21528,6 +21476,29 @@ impl SessionManager {
       if eligible.is_empty() {
         return Err("没有可用的群聊成员（请检查成员登录或配置状态）".to_string());
       }
+      // 手机端开始在 UI 上填完 4 步后再在第一步失败最伤人：这里提前把
+      // 「网页账号不能自动执行」的步骤点出来，并给出可执行的替代路径。
+      #[cfg(not(desktop))]
+      {
+        for (i, draft) in request.steps.iter().enumerate() {
+          let Some(uuid) = normalize_uuid(&draft.member.uuid) else {
+            continue;
+          };
+          let key = AccountKey {
+            provider_id: draft.member.provider_id.clone(),
+            uuid,
+          };
+          if !Self::mobile_member_can_execute_locked(&locked, &key) {
+            let alias = Self::resolve_member_alias_locked(&locked, &key)
+              .unwrap_or_else(|| draft.member.provider_id.as_str().to_string());
+            return Err(format!(
+              "第 {} 步的「{}」是网页账号，手机端只能单独打开对话、不能自动执行。请改用 API 成员，或已开启协议直连的账号（Cue / 小豆 / Dot / Hark / Muse）",
+              i + 1,
+              alias
+            ));
+          }
+        }
+      }
 
       let ts = now_ms();
       let user_msg_id = Uuid::new_v4().hyphenated().to_string();
@@ -22691,6 +22662,41 @@ impl SessionManager {
     eligible_members
   }
 
+  /// 手机端能否自动执行某个成员的回合：
+  /// - OpenAI API / CLI 中的 API 成员；
+  /// - 走原生协议的账号（Cue / 小豆 / Dot），或已开启协议通道的 Hark / Muse。
+  /// 其余网页账号在手机端只能单独打开对话，不参与群聊 / 协同的自动接力。
+  #[cfg_attr(desktop, allow(dead_code))]
+  fn mobile_member_can_execute_locked(locked: &InnerState, key: &AccountKey) -> bool {
+    if key.provider_id.is_external() {
+      return locked
+        .store
+        .external_agents
+        .iter()
+        .any(|e| e.account_key() == *key && e.kind == ExternalAgentKind::OpenaiApi);
+    }
+    if !(key.provider_id.is_cue()
+      || key.provider_id.is_xiaodou()
+      || key.provider_id.is_dot()
+      || key.provider_id.is_hark()
+      || key.provider_id.is_muse())
+    {
+      return false;
+    }
+    let Some(acc) = locked
+      .store
+      .accounts
+      .iter()
+      .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+    else {
+      return false;
+    };
+    key.provider_id.is_cue()
+      || key.provider_id.is_xiaodou()
+      || acc.lightweight_chat
+      || locked.store.settings.enable_protocol_transport
+  }
+
   #[cfg_attr(not(desktop), allow(dead_code))]
   fn channel_display_label_locked(locked: &InnerState, channel_pid: &ProviderId) -> String {
     if channel_pid.is_api() {
@@ -23473,9 +23479,14 @@ impl SessionManager {
         .filter(|e| e.kind == ExternalAgentKind::OpenaiApi)
         .map(|e| e.account_key())
         .collect();
-      if !targets.iter().any(|(key, _, _)| api_keys.contains(key)) {
+      let protocol_keys: Vec<AccountKey> = targets
+        .iter()
+        .map(|(key, _, _)| key.clone())
+        .filter(|key| !api_keys.contains(key) && Self::mobile_member_can_execute_locked(&locked, key))
+        .collect();
+      if protocol_keys.is_empty() && !targets.iter().any(|(key, _, _)| api_keys.contains(key)) {
         return Err(
-          "移动端群聊仅支持 API 成员：请先在「API/CLI」中添加 OpenAI 兼容成员并加入本群"
+          "手机端只能自动执行 API 成员或已开启协议直连的账号（Cue / 小豆 / Dot / Hark / Muse）；网页账号可以单独打开对话，但不参与自动接力。请先在「API/CLI」里添加免费 API 成员，或改用协议账号。"
             .to_string(),
         );
       }
@@ -23503,16 +23514,20 @@ impl SessionManager {
           ..Default::default()
         });
 
-      let mut jobs: Vec<(AccountKey, String)> = Vec::new();
+      let mut jobs: Vec<(AccountKey, String, bool)> = Vec::new();
       for (offset, (member_key, alias, _channel)) in targets.into_iter().enumerate() {
         let reply_id = Uuid::new_v4().hyphenated().to_string();
         let is_api_member = api_keys.contains(&member_key);
-        let (status, error) = if is_api_member {
+        let is_protocol_member = !is_api_member && protocol_keys.contains(&member_key);
+        let (status, error) = if is_api_member || is_protocol_member {
           (GroupReplyStatus::Queued, None)
         } else {
           (
             GroupReplyStatus::Error,
-            Some("网页账号成员需在桌面版中生成回复，移动端仅支持 API 成员".to_string()),
+            Some(
+              "网页账号仅桌面版可自动执行；手机端可单独打开该账号对话，或改用 API / 协议成员"
+                .to_string(),
+            ),
           )
         };
         locked.store.group_chats[g_idx]
@@ -23536,7 +23551,9 @@ impl SessionManager {
             ..Default::default()
           });
         if is_api_member {
-          jobs.push((member_key, reply_id));
+          jobs.push((member_key, reply_id, false));
+        } else if is_protocol_member {
+          jobs.push((member_key, reply_id, true));
         }
       }
 
@@ -23560,10 +23577,16 @@ impl SessionManager {
     let uid = user_msg_id.clone();
     let raw = trimmed.clone();
     tauri::async_runtime::spawn(async move {
-      for (member_key, msg_id) in jobs {
-        mgr
-          .run_mobile_group_turn(&app_handle, &gid, &member_key, &msg_id, &uid, &raw)
-          .await;
+      for (member_key, msg_id, is_protocol) in jobs {
+        if is_protocol {
+          mgr
+            .run_mobile_protocol_turn(&app_handle, &gid, &member_key, &msg_id, &uid, &raw)
+            .await;
+        } else {
+          mgr
+            .run_mobile_group_turn(&app_handle, &gid, &member_key, &msg_id, &uid, &raw)
+            .await;
+        }
       }
     });
 
@@ -23610,13 +23633,12 @@ impl SessionManager {
       ) {
         return Err("仅支持对失败或待授权的消息点击重试".to_string());
       }
-      let is_api_member = locked
-        .store
-        .external_agents
-        .iter()
-        .any(|e| e.account_key() == member_key && e.kind == ExternalAgentKind::OpenaiApi);
-      if !is_api_member {
-        return Err("网页账号成员需在桌面版中重试".to_string());
+      let can_execute = Self::mobile_member_can_execute_locked(&locked, &member_key);
+      if !can_execute {
+        return Err(
+          "该成员在手机端不能自动执行（网页账号仅桌面版可用）；请改用 API 成员或已开启协议直连的账号"
+            .to_string(),
+        );
       }
 
       let (user_msg_id, raw_content) = locked.store.group_chats[g_idx].messages[..msg_idx]
@@ -23648,16 +23670,37 @@ impl SessionManager {
     let gid = group_id.clone();
     let mid = msg_id.clone();
     tauri::async_runtime::spawn(async move {
-      mgr
-        .run_mobile_group_turn(
-          &app_handle,
-          &gid,
-          &member_key,
-          &mid,
-          &user_msg_id,
-          &raw_content,
-        )
-        .await;
+      let is_api_member = {
+        let locked = mgr.inner.lock().await;
+        locked
+          .store
+          .external_agents
+          .iter()
+          .any(|e| e.account_key() == member_key && e.kind == ExternalAgentKind::OpenaiApi)
+      };
+      if is_api_member {
+        mgr
+          .run_mobile_group_turn(
+            &app_handle,
+            &gid,
+            &member_key,
+            &mid,
+            &user_msg_id,
+            &raw_content,
+          )
+          .await;
+      } else {
+        mgr
+          .run_mobile_protocol_turn(
+            &app_handle,
+            &gid,
+            &member_key,
+            &mid,
+            &user_msg_id,
+            &raw_content,
+          )
+          .await;
+      }
     });
 
     Ok(snap)
@@ -23778,6 +23821,50 @@ impl SessionManager {
           )
           .await;
       }
+    }
+  }
+
+  /// 手机端执行协议成员（Cue / 小豆 / Dot / Hark / Muse）的一轮发言。
+  /// 协议通道可用时与桌面端完全一致；不可用时给出明确原因，而不是留一个转圈。
+  #[cfg(not(desktop))]
+  async fn run_mobile_protocol_turn(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    member_key: &AccountKey,
+    msg_id: &str,
+    user_msg_id: &str,
+    raw_user_content: &str,
+  ) {
+    let res = self
+      .try_protocol_member_turn(
+        app,
+        group_id,
+        member_key,
+        msg_id,
+        user_msg_id,
+        raw_user_content,
+        None,
+        None,
+        None,
+        0,
+      )
+      .await;
+    if res.is_none() {
+      self
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          GroupReplyStatus::Error,
+          None,
+          Some(Some(
+            "该账号未开启协议直连，手机端无法自动执行；请到设置里开启「协议直连」，或改用 API 成员"
+              .to_string(),
+          )),
+          true,
+        )
+        .await;
     }
   }
 
@@ -25628,7 +25715,7 @@ impl SessionManager {
               msg_id,
               GroupReplyStatus::Error,
               None,
-              Some(Some("移动端仅支持 Hark / Muse 协议直连或 OpenAI API 成员，请确认账号已登录并开启协议直连".to_string())),
+              Some(Some("该成员的协议通道未就绪，本轮未执行；请确认账号已登录并开启协议直连，或在桌面版运行".to_string())),
               true,
             )
             .await;

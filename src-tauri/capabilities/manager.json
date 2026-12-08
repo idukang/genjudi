@@ -2,8 +2,13 @@
   "identifier": "manager-local-only",
   "description": "Grant account management commands strictly to the local manager webview",
   "local": true,
-  "windows": ["main", "manager"],
-  "webviews": ["manager"],
+  "windows": [
+    "main",
+    "manager"
+  ],
+  "webviews": [
+    "manager"
+  ],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
@@ -77,7 +82,6 @@
     "allow-delete-prompt-template",
     "allow-add-custom-provider",
     "allow-delete-custom-provider",
-    "allow-update-webdav-auto-sync",
     "allow-update-cloud-sync-config",
     "allow-export-cloud-sync-config-qr",
     "allow-import-cloud-sync-config-uri",
@@ -106,7 +110,6 @@
     "allow-reset-site-adapter-overrides",
     "allow-export-config-bundle",
     "allow-import-config-bundle",
-    "allow-add-custom-provider",
     "allow-add-web-preset-provider",
     "allow-poll-mobile-oauth-callback",
     "allow-update-custom-provider",
@@ -122,9 +125,6 @@
     "allow-stop-lan-sync-share",
     "allow-pull-lan-sync-share",
     "allow-scan-sync-qr-code",
-    "allow-test-webdav-sync",
-    "allow-push-webdav-sync",
-    "allow-pull-webdav-sync",
     "allow-test-cloud-sync",
     "allow-push-cloud-sync",
     "allow-pull-cloud-sync"

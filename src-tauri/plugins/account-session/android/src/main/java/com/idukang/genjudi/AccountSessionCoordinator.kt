@@ -270,6 +270,17 @@ object AccountSessionCoordinator {
         ch.send(obj)
     }
 
+    fun emitNotice(reason: String) {
+        if (reason.isBlank()) return
+        val ch = synchronized(lock) { eventChannel } ?: return
+        ch.send(
+            JSObject().apply {
+                put("kind", "notice")
+                put("reason", reason)
+            },
+        )
+    }
+
     fun emitOAuthCallback(url: String) {
         if (url.isBlank()) return
         val ch = synchronized(lock) {

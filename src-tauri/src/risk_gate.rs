@@ -119,6 +119,12 @@ impl RiskAssessment {
 }
 
 /// 中文高危按钮/指令词表（子串匹配）。
+///
+/// 删除类词分两档：`CJK_TERMS` 里是无歧义的强动作（删除、注销、卸载…），
+/// 命中即判 Destructive；「格式化 / 重置 / 移除 / 停用 / 清空」这类词既能指
+/// 正常的技术操作（把结果格式化为表格、重置样式、移除重复项），也能指真删除，
+/// 所以放在 `CJK_CONTEXTUAL_DESTRUCTIVE`，必须同时出现「账号 / 文件 / 记录 /
+/// 会话 / 数据 / 密码」等删除对象才算 Destructive，避免误停整轮协同。
 const CJK_TERMS: &[(&str, RiskLevel)] = &[
   // 资金
   ("支付", RiskLevel::Money),
@@ -155,12 +161,8 @@ const CJK_TERMS: &[(&str, RiskLevel)] = &[
   ("解绑", RiskLevel::Destructive),
   ("取消订阅", RiskLevel::Destructive),
   ("销毁", RiskLevel::Destructive),
-  ("格式化", RiskLevel::Destructive),
   ("恢复出厂", RiskLevel::Destructive),
-  ("重置", RiskLevel::Destructive),
-  ("移除", RiskLevel::Destructive),
   ("吊销", RiskLevel::Destructive),
-  ("停用", RiskLevel::Destructive),
   ("封禁", RiskLevel::Destructive),
   ("永久删除", RiskLevel::Destructive),
   ("删除账号", RiskLevel::Destructive),
@@ -183,7 +185,19 @@ const CJK_TERMS: &[(&str, RiskLevel)] = &[
   ("发帖", RiskLevel::Outbound),
 ];
 
+/// 需要「动作 + 删除对象」同时出现的破坏性词。
+const CJK_CONTEXTUAL_DESTRUCTIVE: &[&str] = &["格式化", "重置", "移除", "停用", "清空"];
+
+/// 删除对象词：只有这些词出现在动作附近时，上下文删除词才升级为 Destructive。
+const CJK_DESTRUCTIVE_TARGETS: &[&str] = &[
+  "账号", "帐号", "账户", "资料", "数据", "文件", "记录", "会话", "对话", "聊天",
+  "历史", "消息", "磁盘", "硬盘", "数据库", "仓库", "目录", "缓存", "配置", "设置",
+  "密码", "令牌", "授权", "权限", "成员", "好友", "列表", "草稿", "内容", "账单",
+  "地址", "备份", "证书", "订阅",
+];
+
 /// 英文词表（按词边界匹配，避免 "order" 命中 "border"）。
+/// 英文强动作词：按词边界命中即判 Destructive。
 const ASCII_TERMS: &[(&str, RiskLevel)] = &[
   ("pay", RiskLevel::Money),
   ("payment", RiskLevel::Money),
@@ -206,18 +220,13 @@ const ASCII_TERMS: &[(&str, RiskLevel)] = &[
   ("bank card", RiskLevel::Money),
   ("wallet", RiskLevel::Money),
   ("delete", RiskLevel::Destructive),
-  ("remove", RiskLevel::Destructive),
   ("erase", RiskLevel::Destructive),
   ("wipe", RiskLevel::Destructive),
-  ("clear all", RiskLevel::Destructive),
   ("uninstall", RiskLevel::Destructive),
   ("log out", RiskLevel::Destructive),
   ("logout", RiskLevel::Destructive),
   ("sign out", RiskLevel::Destructive),
-  ("deactivate", RiskLevel::Destructive),
   ("cancel subscription", RiskLevel::Destructive),
-  ("revoke", RiskLevel::Destructive),
-  ("reset", RiskLevel::Destructive),
   ("format disk", RiskLevel::Destructive),
   ("purge", RiskLevel::Destructive),
   ("destroy", RiskLevel::Destructive),
@@ -237,6 +246,28 @@ const ASCII_TERMS: &[(&str, RiskLevel)] = &[
   ("direct message", RiskLevel::Outbound),
 ];
 
+/// 英文里需要「动作 + 删除对象」的破坏性词（remove / reset / clear …）。
+const ASCII_CONTEXTUAL_DESTRUCTIVE: &[&str] = &[
+  "remove",
+  "reset",
+  "clear",
+  "clear all",
+  "deactivate",
+  "revoke",
+  "purge",
+  "destroy",
+  "terminate",
+];
+
+/// 英文删除对象词。
+const ASCII_DESTRUCTIVE_TARGETS: &[&str] = &[
+  "account", "accounts", "file", "files", "data", "record", "records", "conversation",
+  "chat", "history", "message", "messages", "database", "repo", "repository", "directory",
+  "folder", "cache", "config", "configuration", "settings", "password", "token", "permission",
+  "permissions", "member", "members", "list", "draft", "content", "billing", "address",
+  "backup", "certificate", "subscription", "disk",
+];
+
 fn contains_ascii_word_phrase(haystack_lower: &str, phrase: &str) -> bool {
   let bytes = haystack_lower.as_bytes();
   if phrase.is_empty() {
@@ -252,6 +283,31 @@ fn contains_ascii_word_phrase(haystack_lower: &str, phrase: &str) -> bool {
       return true;
     }
     offset = start + 1;
+  }
+  false
+}
+
+/// 词是否出现在某个删除对象附近（前 `before` 字、后 `after` 字以内）。
+/// 只看同一段文本里的相邻关系，避免「格式化表格」和别处的「账号」被误连在一起。
+fn term_near_any(text: &str, term: &str, targets: &[&str], before: usize, after: usize) -> bool {
+  let chars: Vec<char> = text.chars().collect();
+  let term_chars: Vec<char> = term.chars().collect();
+  let n = chars.len();
+  let m = term_chars.len();
+  if m == 0 || m > n {
+    return false;
+  }
+  let mut idx = 0usize;
+  while idx + m <= n {
+    if chars[idx..idx + m] == term_chars[..] {
+      let start = idx.saturating_sub(before);
+      let end = (idx + m + after).min(n);
+      let window: String = chars[start..end].iter().collect();
+      if targets.iter().any(|t| window.contains(t)) {
+        return true;
+      }
+    }
+    idx += 1;
   }
   false
 }
@@ -279,6 +335,28 @@ pub fn classify_all(parts: &[&str]) -> RiskAssessment {
     if joined.contains(term) {
       if *term_level > level {
         level = *term_level;
+      }
+      if terms.len() < MAX_MATCHED_TERMS && !terms.iter().any(|t| t == term) {
+        terms.push((*term).to_string());
+      }
+    }
+  }
+  for term in CJK_CONTEXTUAL_DESTRUCTIVE {
+    if term_near_any(&joined, term, CJK_DESTRUCTIVE_TARGETS, 8, 12) {
+      if RiskLevel::Destructive > level {
+        level = RiskLevel::Destructive;
+      }
+      if terms.len() < MAX_MATCHED_TERMS && !terms.iter().any(|t| t == term) {
+        terms.push((*term).to_string());
+      }
+    }
+  }
+  for term in ASCII_CONTEXTUAL_DESTRUCTIVE {
+    if contains_ascii_word_phrase(&lower, term)
+      && term_near_any(&lower, term, ASCII_DESTRUCTIVE_TARGETS, 24, 40)
+    {
+      if RiskLevel::Destructive > level {
+        level = RiskLevel::Destructive;
       }
       if terms.len() < MAX_MATCHED_TERMS && !terms.iter().any(|t| t == term) {
         terms.push((*term).to_string());
@@ -455,6 +533,46 @@ mod tests {
     assert_eq!(classify("border order sorting").level, RiskLevel::Safe);
     assert_eq!(classify("please pay the invoice").level, RiskLevel::Money);
     assert_eq!(classify("reset the password now").level, RiskLevel::Destructive);
+  }
+
+  #[test]
+  fn technical_wording_is_not_destructive() {
+    for text in [
+      "把结果格式化为 Markdown 表格",
+      "移除重复项后按分数排序",
+      "重置一下这个示例的样式",
+      "停用这条临时规则",
+      "清空输入框再重新粘贴",
+      "Normalize the output, remove duplicate rows and reset the styling.",
+    ] {
+      let a = classify(text);
+      assert!(
+        a.level < RiskLevel::Destructive,
+        "expected non-destructive for {text}, got {:?}",
+        a.level
+      );
+    }
+  }
+
+  #[test]
+  fn contextual_terms_still_catch_real_deletion() {
+    for text in [
+      "重置账号密码",
+      "移除该成员的全部权限",
+      "清空聊天记录",
+      "格式化硬盘并重装系统",
+      "停用这个账号",
+      "Reset the account password",
+      "Remove all members from the workspace",
+      "Clear the chat history",
+    ] {
+      let a = classify(text);
+      assert!(
+        a.level >= RiskLevel::Destructive,
+        "expected destructive for {text}, got {:?}",
+        a.level
+      );
+    }
   }
 
   #[test]

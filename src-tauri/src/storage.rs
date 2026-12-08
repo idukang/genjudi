@@ -2289,6 +2289,63 @@ pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), S
   })
 }
 
+/// 启动时回收上一次进程残留的「执行中」状态。
+///
+/// App 在协同执行中被杀 / 被系统回收后，存储里的 run 仍是 `Running`、
+/// 步骤仍是 `Running`，之后该群新建协同一律被「已有协同流程正在执行」拒绝，
+/// 除非用户自己找到暂停/清除。这里在加载时统一改成「已中断、可继续」：
+/// - run → `Paused`，`haltCode = app_restarted`；
+/// - 执行中的步骤 → `Failed`（点「继续」会重置为待执行）；
+/// - 还在排队/生成中的回复消息 → `Error`，提示可重试。
+/// 返回被回收的协同轮数，便于写入启动提示。
+pub fn recover_orphan_orchestration_runs(store: &mut AccountsStoreFile) -> usize {
+  let mut recovered = 0usize;
+  for group in store.group_chats.iter_mut() {
+    let Some(run) = group.orchestration.as_mut() else {
+      continue;
+    };
+    if run.status != GroupOrchestrationRunStatus::Running {
+      continue;
+    }
+    run.status = GroupOrchestrationRunStatus::Paused;
+    run.halt_code = Some("app_restarted".to_string());
+    run.halt_detail = Some(
+      "App 上次在协同执行中被关闭，已自动暂停；可点「继续」从中断处恢复".to_string(),
+    );
+    for step in run.steps.iter_mut() {
+      if matches!(
+        step.status,
+        GroupOrchestrationStepStatus::Running | GroupOrchestrationStepStatus::Waiting
+      ) {
+        step.status = GroupOrchestrationStepStatus::Failed;
+        if step.error.is_none() {
+          step.error = Some("App 在协同执行中被关闭，本步已中断，可点「继续」重新执行".to_string());
+        }
+      }
+    }
+    run.updated_at_ms = now_ms();
+    recovered += 1;
+  }
+  if recovered > 0 {
+    for group in store.group_chats.iter_mut() {
+      for msg in group.messages.iter_mut() {
+        if msg.role == "assistant"
+          && matches!(
+            msg.status,
+            GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+          )
+        {
+          msg.status = GroupReplyStatus::Error;
+          if msg.error.is_none() {
+            msg.error = Some("App 被关闭，本次生成已中断，可点「重试」".to_string());
+          }
+        }
+      }
+    }
+  }
+  recovered
+}
+
 pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
   if !path.exists() {
     return LoadedAccountsStore {
@@ -2362,6 +2419,71 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
 mod tests {
   use super::migrate_from_value;
   use serde_json::json;
+
+  #[test]
+  fn orphan_running_orchestration_is_paused_on_startup() {
+    use super::{
+      recover_orphan_orchestration_runs, AccountsStoreFile, GroupChatRecord,
+      GroupOrchestrationRunStatus, GroupOrchestrationStepStatus, GroupReplyStatus,
+    };
+    let mut store = AccountsStoreFile::default();
+    let group: GroupChatRecord = serde_json::from_value(json!({
+      "id": "g1",
+      "name": "test",
+      "orchestration": {
+        "id": "run1",
+        "kind": "pipeline",
+        "title": "t",
+        "prompt": "p",
+        "status": "running",
+        "steps": [
+          {
+            "id": "s1",
+            "label": "step1",
+            "roleTitle": "",
+            "roleDuty": "",
+            "layer": "exec",
+            "member": { "providerId": "api", "uuid": "00000000-0000-4000-8000-000000000001" },
+            "instruction": "do it",
+            "messageId": "m1",
+            "status": "running"
+          }
+        ],
+        "conclusion": "",
+        "userMsgId": "u1",
+        "createdAtMs": 1,
+        "updatedAtMs": 1
+      },
+      "messages": [
+        {
+          "id": "m1",
+          "role": "assistant",
+          "senderName": "A",
+          "content": "",
+          "createdAtMs": 1,
+          "status": "sending"
+        }
+      ]
+    }))
+    .expect("group fixture");
+    assert_eq!(
+      group.orchestration.as_ref().unwrap().status,
+      GroupOrchestrationRunStatus::Running
+    );
+    store.group_chats.push(group);
+
+    assert_eq!(recover_orphan_orchestration_runs(&mut store), 1);
+    let run = store.group_chats[0].orchestration.as_ref().unwrap();
+    assert_eq!(run.status, GroupOrchestrationRunStatus::Paused);
+    assert_eq!(run.halt_code.as_deref(), Some("app_restarted"));
+    assert!(run.halt_detail.is_some());
+    assert_eq!(run.steps[0].status, GroupOrchestrationStepStatus::Failed);
+    assert!(run.steps[0].error.is_some());
+    assert_eq!(store.group_chats[0].messages[0].status, GroupReplyStatus::Error);
+
+    // 再跑一次不应重复回收。
+    assert_eq!(recover_orphan_orchestration_runs(&mut store), 0);
+  }
 
   #[test]
   fn migrate_proxy_url_accepts_camel_snake_and_malformed_types() {

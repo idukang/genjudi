@@ -13,6 +13,35 @@
 
 export type WebPresetRegion = "global" | "china";
 
+/**
+ * 安卓内嵌 WebView 里实际能用的首选登录方式。
+ * - phone：手机号验证码
+ * - email：邮箱验证码 / 邮箱密码
+ * - password：账号密码（平台自有账号）
+ * - wechat_qr：页面内微信二维码（需手机装微信 App 扫码）
+ * - google_system：只能用 Google 登录，安卓需到系统浏览器完成
+ * - cookie：App 内无法登录，需在桌面浏览器登录后导入 Cookie
+ */
+export type WebPresetMobileLogin =
+  | "phone"
+  | "email"
+  | "password"
+  | "wechat_qr"
+  | "google_system"
+  | "cookie";
+
+export const WEB_PRESET_MOBILE_LOGIN_LABELS: Record<
+  WebPresetMobileLogin,
+  { zh: string; en: string }
+> = {
+  phone: { zh: "手机号验证码", en: "Phone code" },
+  email: { zh: "邮箱验证码 / 密码", en: "Email code / password" },
+  password: { zh: "账号密码", en: "Account password" },
+  wechat_qr: { zh: "微信扫码（需微信 App）", en: "WeChat QR (needs WeChat app)" },
+  google_system: { zh: "Google 登录（限系统浏览器）", en: "Google (system browser only)" },
+  cookie: { zh: "导入 Cookie", en: "Import cookies" },
+};
+
 export interface WebAiPreset {
   /** 稳定标识，测试与界面按它查找；改文案不要改 id。 */
   id: string;
@@ -31,6 +60,8 @@ export interface WebAiPreset {
   mark: string;
   noteZh: string;
   noteEn: string;
+  /** 安卓 WebView 里首选、可用的登录方式（如实标注能力边界）。 */
+  mobileLogin: WebPresetMobileLogin;
   /** 预留占位：不提供任何外部网页 / API 入口，界面只展示说明。 */
   reserved?: boolean;
 }
@@ -43,6 +74,7 @@ export const WEB_PRESET_REGION_LABELS: Record<WebPresetRegion, { zh: string; en:
 export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
   {
     id: "claude",
+    mobileLogin: "email",
     name: "Claude",
     region: "global",
     entryUrl: "https://claude.ai/new",
@@ -56,6 +88,7 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
   },
   {
     id: "gemini",
+    mobileLogin: "google_system",
     name: "Gemini",
     region: "global",
     entryUrl: "https://gemini.google.com/app",
@@ -64,11 +97,12 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
     iconBg: "#4285F4",
     iconFg: "#FFFFFF",
     mark: "G",
-    noteZh: "Google 官方对话页；安卓端 Google 登录会被系统策略接管，建议先登录 Google 后在 App 内切换，或导入 Cookie。",
-    noteEn: "Google's chat app. Android hands Google sign-in to the system browser; sign in first or import cookies.",
+    noteZh: "只能 Google 登录：安卓内嵌浏览器无法完成授权，请到系统浏览器登录后「导入 Cookie」，或改用 Gemini API 成员。",
+    noteEn: "Google sign-in only; Android blocks it inside embedded WebViews. Sign in via system browser and import cookies, or use a Gemini API member.",
   },
   {
     id: "grok",
+    mobileLogin: "password",
     name: "Grok",
     region: "global",
     entryUrl: "https://grok.com/",
@@ -82,6 +116,7 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
   },
   {
     id: "perplexity",
+    mobileLogin: "email",
     name: "Perplexity",
     region: "global",
     entryUrl: "https://www.perplexity.ai/",
@@ -95,6 +130,7 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
   },
   {
     id: "poe",
+    mobileLogin: "email",
     name: "Poe",
     region: "global",
     entryUrl: "https://poe.com/",
@@ -108,6 +144,7 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
   },
   {
     id: "copilot",
+    mobileLogin: "password",
     name: "Microsoft Copilot",
     region: "global",
     entryUrl: "https://copilot.microsoft.com/",
@@ -129,6 +166,7 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
   },
   {
     id: "huggingchat",
+    mobileLogin: "email",
     name: "HuggingChat",
     region: "global",
     entryUrl: "https://huggingface.co/chat",
@@ -142,6 +180,7 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
   },
   {
     id: "wabi",
+    mobileLogin: "email",
     name: "Wabi",
     region: "global",
     entryUrl: "https://wabi.ai/",
@@ -155,6 +194,7 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
   },
   {
     id: "deepseek",
+    mobileLogin: "phone",
     name: "DeepSeek",
     region: "china",
     entryUrl: "https://chat.deepseek.com/",
@@ -168,6 +208,7 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
   },
   {
     id: "kimi",
+    mobileLogin: "phone",
     name: "Kimi",
     region: "china",
     entryUrl: "https://www.kimi.com/",
@@ -181,6 +222,7 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
   },
   {
     id: "qwen",
+    mobileLogin: "password",
     name: "通义千问 Qwen",
     region: "china",
     entryUrl: "https://chat.qwen.ai/",
@@ -194,6 +236,7 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
   },
   {
     id: "yuanbao",
+    mobileLogin: "wechat_qr",
     name: "腾讯元宝",
     region: "china",
     entryUrl: "https://yuanbao.tencent.com/",
@@ -209,11 +252,12 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
     iconBg: "#1E6FFF",
     iconFg: "#FFFFFF",
     mark: "元",
-    noteZh: "腾讯元宝网页版；微信扫码或 QQ 账号登录。",
-    noteEn: "Tencent Yuanbao web app; WeChat QR or QQ sign-in.",
+    noteZh: "腾讯元宝网页版；页面内微信二维码扫码（需手机装微信），或 QQ 账号密码登录。",
+    noteEn: "Tencent Yuanbao web app; scan the in-page WeChat QR (WeChat app required) or sign in with a QQ password.",
   },
   {
     id: "chatglm",
+    mobileLogin: "phone",
     name: "智谱清言",
     region: "china",
     entryUrl: "https://chatglm.cn/",
@@ -227,6 +271,7 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
   },
   {
     id: "yiyan",
+    mobileLogin: "password",
     name: "文心一言",
     region: "china",
     entryUrl: "https://yiyan.baidu.com/",
@@ -240,6 +285,7 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
   },
   {
     id: "minimax",
+    mobileLogin: "phone",
     name: "MiniMax 海螺",
     region: "china",
     entryUrl: "https://chat.minimaxi.com/",
@@ -253,6 +299,7 @@ export const WEB_AI_PRESETS: readonly WebAiPreset[] = [
   },
   {
     id: "pickle",
+    mobileLogin: "cookie",
     name: "Pickle",
     region: "global",
     entryUrl: "",
@@ -322,6 +369,9 @@ export function validateWebPresetCatalog(
     seen.add(preset.id);
     if (!preset.name.trim()) problems.push(`${preset.id}: empty name`);
     if (!preset.noteZh.trim() || !preset.noteEn.trim()) problems.push(`${preset.id}: missing notes`);
+    if (!Object.hasOwn(WEB_PRESET_MOBILE_LOGIN_LABELS, preset.mobileLogin)) {
+      problems.push(`${preset.id}: bad mobileLogin ${preset.mobileLogin}`);
+    }
     if (preset.reserved) continue;
     if (!isOfficialHttpsUrl(preset.entryUrl)) problems.push(`${preset.id}: unsafe entryUrl`);
     if (!isOfficialHttpsUrl(preset.homepageUrl)) problems.push(`${preset.id}: unsafe homepageUrl`);

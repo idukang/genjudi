@@ -1204,6 +1204,11 @@ body,
   color: var(--primary);
   border-color: rgba(37, 99, 235, 0.24);
 }
+.web-only-pill {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text-sub);
+  border-color: rgba(148, 163, 184, 0.32);
+}
 
 .modal-check-row {
   display: flex;
@@ -11410,6 +11415,49 @@ body.wx-col-resizing * {
   padding: 1px 6px;
   border-radius: 999px;
   background: var(--card-hover);
+  color: var(--text-sub);
+}
+.web-preset-login-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-soft, rgba(127, 127, 127, 0.28));
+  color: var(--text-sub);
+  white-space: nowrap;
+}
+.mobile-cap-banner {
+  margin: 8px 12px 4px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(234, 179, 8, 0.45);
+  background: rgba(234, 179, 8, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mobile-cap-title {
+  font-size: 13px;
+  font-weight: 700;
+}
+.mobile-cap-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-sub);
+}
+.mobile-cap-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pool-mobile-cap-note {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(127, 127, 127, 0.28);
+  background: var(--card-hover);
+  font-size: 11.5px;
+  line-height: 1.45;
   color: var(--text-sub);
 }
 .web-preset-sub {
