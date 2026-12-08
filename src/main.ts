@@ -4743,13 +4743,22 @@ function formatGroupPickerHint(
   eligibleCount: number,
   ineligibleCount: number,
   selectedCount: number,
-  hasPickerContent: boolean
+  hasPickerContent: boolean,
+  mobile = false
 ): string {
   if (eligibleCount === 0 && !hasPickerContent) {
-    return t("暂无可用成员，请先登录网页账号或添加 API / CLI 成员。");
+    return mobile
+      ? t("暂无可用成员，请先登录协议账号（Cue / 小豆 / Dot / Hark / Muse）或添加 API 成员。")
+      : t("暂无可用成员，请先登录网页账号或添加 API / CLI 成员。");
   }
   if (ineligibleCount > 0) {
     return t("已自动过滤 {0} 个未登录或登录失效网页账号（已选 {1}/30）。", ineligibleCount, selectedCount);
+  }
+  if (mobile) {
+    return t(
+      "手机端群聊只支持协议账号（Cue / 小豆 / Dot / Hark / Muse）与 API 成员；网页账号仅桌面端群聊（已选 {0}/30）。",
+      selectedCount
+    );
   }
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
@@ -5866,6 +5875,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const gModal = modal;
     const editing = Boolean(gModal.group);
     const saving = Boolean(gModal.saving);
+    const isMobileGroup = isMobilePlatform(state.platform);
     const extAgents = state.externalAgents ?? [];
     const eligibleCount =
       state.accounts.filter((a) => isAccountGroupEligible(state, a)).length + extAgents.length;
@@ -5893,20 +5903,26 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   const checked = gModal.selectedMembers.some(
                     (m) => m.providerId === acc.providerId && m.uuid === acc.uuid
                   );
+                  // 手机端：网页账号在群聊里无法自动执行，标清楚并禁止新选；
+                  // 已选中的老成员仍可点取消，不把用户卡住。
+                  const mobileBlocked =
+                    isMobileGroup &&
+                    !isMobileExecutableMember(state, { providerId: acc.providerId, uuid: acc.uuid });
+                  const optionDisabled = saving || (mobileBlocked && !checked);
                   const cookieHint = formatCookieExpiry(acc);
                   return `
                     <button
-                      class="group-member-option ${checked ? "selected" : ""}"
+                      class="group-member-option ${checked ? "selected" : ""} ${mobileBlocked ? "mobile-blocked" : ""}"
                       data-toggle-group-member="1"
                       data-member-provider="${escapeHtml(acc.providerId)}"
                       data-member-uuid="${escapeHtml(acc.uuid)}"
                       type="button"
-                      ${saving ? "disabled" : ""}
+                      ${optionDisabled ? "disabled" : ""}
                     >
                       <span class="group-check-box">${checked ? "✓" : ""}</span>
                       ${renderMemberAvatarNode(state, acc, acc.alias, "mini")}
                       <span class="group-option-meta">
-                        <span class="group-option-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                        <span class="group-option-name">${escapeHtml(localizeAccountAlias(acc.alias))}${mobileBlocked ? `<span class="group-option-badge">${tHtml("仅桌面端群聊")}</span>` : ""}</span>
                         ${cookieHint ? `<span class="group-option-sub">${escapeHtml(cookieHint.shortText)}</span>` : ""}
                       </span>
                     </button>
@@ -5972,8 +5988,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       eligibleCount,
       ineligibleCount,
       gModal.selectedMembers.length,
-      Boolean(pickerContent)
+      Boolean(pickerContent),
+      isMobileGroup
     );
+    const pickerDesc = isMobileGroup
+      ? "选择参与群聊的协议账号（Cue / 小豆 / Dot / Hark / Muse）或 API 成员；网页账号仅桌面端群聊"
+      : "选择参与群聊的网页账号或 API / CLI 成员";
 
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
@@ -5981,7 +6001,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-title">${editing ? t("编辑「{0}」", escapeHtml(gModal.group!.name)) : t("创建群聊")}</div>
           <input id="modal-group-name-input" class="modal-input" maxlength="32" placeholder="${tHtml("群聊名称（如：产品头脑风暴）")}" aria-label="${tHtml("群聊名称")}" value="${escapeHtml(gModal.nameDraft)}" ${saving ? "disabled" : ""} />
           <div class="group-picker-head-row">
-            <div class="modal-desc">${tHtml("选择参与群聊的网页账号或 API / CLI 成员")}</div>
+            <div class="modal-desc">${tHtml(pickerDesc)}</div>
             <button id="open-external-agents-from-group-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 管理 API/CLI")}</button>
           </div>
           <div class="group-member-picker">
@@ -9934,13 +9954,26 @@ function renderComparePanel(state: ManagerSnapshot, group: GroupChatRecord): str
 function renderMobileGroupCapabilityBanner(state: ManagerSnapshot, group: GroupChatRecord): string {
   if (!isMobilePlatform(state.platform)) return "";
   if (group.members.length === 0) return "";
-  if (mobileExecutableGroupMembers(state, group).length > 0) return "";
-  return `
+  const executableCount = mobileExecutableGroupMembers(state, group).length;
+  const webCount = group.members.length - executableCount;
+  if (executableCount > 0 && webCount === 0) return "";
+  if (executableCount === 0) {
+    return `
     <div class="mobile-cap-banner" role="status">
       <div class="mobile-cap-title">${tHtml("手机端暂无可自动执行的成员")}</div>
       <div class="mobile-cap-desc">${tHtml("群里的 {0} 个网页账号只能单独打开对话，不能自动接力。添加一个免费 API 成员（Gemini / Groq / OpenRouter / DeepSeek 等），或加入 Cue / 小豆 / Dot / Hark / Muse 协议账号，即可群聊与协同。", group.members.length)}</div>
       <div class="mobile-cap-actions">
         <button class="btn primary" data-open-ext-agents-banner="1" type="button">${tHtml("添加 API 成员")}</button>
+      </div>
+    </div>
+  `;
+  }
+  return `
+    <div class="mobile-cap-banner subtle" role="status">
+      <div class="mobile-cap-title">${tHtml("手机端会跳过群里的 {0} 个网页账号", webCount)}</div>
+      <div class="mobile-cap-desc">${tHtml("网页账号仅支持桌面端群聊，手机端发送时只调度协议账号与 API 成员；需要网页账号参与可单独打开它的对话，或添加一个免费 API 成员。")}</div>
+      <div class="mobile-cap-actions">
+        <button class="btn" data-open-ext-agents-banner="1" type="button">${tHtml("添加 API 成员")}</button>
       </div>
     </div>
   `;
@@ -10189,13 +10222,18 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                       ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
                       : "";
 
+            const isCueMember = senderKey?.providerId === "cue";
+            const inFlight =
+              msg.status === "queued" ||
+              msg.status === "sending" ||
+              msg.status === "streaming";
+            // Cue 走协议通道，手机端也能直接从会话快照同步（卡在「思考中」时的救命键）。
             const canSyncReply = Boolean(
               senderKey &&
                 !meta?.isExternal &&
-                !isMobilePlatform(state.platform) &&
+                (isCueMember || !isMobilePlatform(state.platform)) &&
                 msg.status !== "queued" &&
-                msg.status !== "sending" &&
-                msg.status !== "streaming"
+                (isCueMember || !inFlight)
             );
             const isSyncing = syncingMsgIds.has(msg.id);
             const syncBtnHtml = canSyncReply
@@ -10209,7 +10247,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               : "";
             const pinHoverAction =
               syncBtnHtml || pinBtnHtml || copyBtnHtml
-                ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}">${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}</div>`
+                ? `<div class="group-save-ctx-wrap ${isSyncing ? "is-active" : ""}${syncBtnHtml ? " has-sync" : ""}">${copyBtnHtml}${syncBtnHtml}${pinBtnHtml}</div>`
                 : "";
 
             const authCard =
@@ -15990,7 +16028,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           eligibleCount,
           ineligibleCount,
           modal.selectedMembers.length,
-          true
+          true,
+          isMobilePlatform(state.platform)
         );
       }
       const confirmBtn = document.querySelector<HTMLButtonElement>("#modal-confirm-btn");

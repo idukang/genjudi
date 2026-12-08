@@ -4382,6 +4382,33 @@ body,
   color: var(--text-sub);
 }
 
+/* 手机端不可选的成员：标明「仅桌面端群聊」，但仍看得到、不误以为是登录问题 */
+.group-member-option.mobile-blocked {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+
+.group-option-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 14px;
+  vertical-align: 1px;
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+}
+
+/* 手机端没有 hover：Cue 等协议成员卡片上的「同步回复」常驻显示 */
+.mobile-shell .group-save-ctx-wrap.has-sync {
+  opacity: 1;
+  pointer-events: auto;
+  transform: none;
+}
+
 :root[data-theme="dark"] .group-count-pill,
 :root[data-theme="dark"] .group-provider-tag {
   background: rgba(148, 163, 184, 0.16);
@@ -11435,6 +11462,10 @@ body.wx-col-resizing * {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.mobile-cap-banner.subtle {
+  border-color: rgba(127, 127, 127, 0.3);
+  background: var(--card-hover);
 }
 .mobile-cap-title {
   font-size: 13px;

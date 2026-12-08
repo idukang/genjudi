@@ -873,6 +873,9 @@ pub(crate) struct CueStreamAccumulator {
   seen_attachments: HashSet<String>,
   attachments: Vec<(String, Option<String>, Option<String>)>,
   expected_user_msg_id: Option<String>,
+  /// 发送前会话里已存在的消息 ID。用于识别「本次发送后才出现的新消息」，
+  /// 避免把上一轮的旧回复当成这一轮的答案，也避免因为等不到自己的回声而永久空转。
+  known_ids: HashSet<String>,
   send_started_ms: u64,
   user_msg_acked: bool,
   user_msg_ack_ts: Option<u64>,
@@ -881,9 +884,28 @@ pub(crate) struct CueStreamAccumulator {
   seen_running: bool,
   settled: bool,
   error_msg: Option<String>,
+  /// 是否因为「新消息 id 不在发送前快照里」而提前认定本轮已有回复（服务端回声 id 不一致时的兜底）。
+  adhoc_ack: bool,
 }
 
 impl CueStreamAccumulator {
+  fn is_known(&self, id: &str) -> bool {
+    !id.is_empty() && self.known_ids.contains(id)
+  }
+
+  /// 一条新出现的消息：不在发送前快照里，且时间不早于本次发送（容许 5 秒时钟偏差）。
+  fn is_fresh_after_send(&self, id: &str, ev_ts: Option<u64>) -> bool {
+    if self.is_known(id) {
+      return false;
+    }
+    match ev_ts {
+      Some(ts) if self.send_started_ms > 0 => {
+        ts.saturating_add(5_000) >= self.send_started_ms
+      }
+      _ => true,
+    }
+  }
+
   fn record_event_id(&mut self, ev: &serde_json::Map<String, Value>, top_id: Option<&str>) {
     if let Some(eid) = ev
       .get("id")
@@ -904,8 +926,24 @@ impl CueStreamAccumulator {
       && ev_ts.is_some_and(|ts| ts < self.send_started_ms.saturating_sub(2_000));
     match ev_type {
       "chatDelta" => {
-        if awaiting_ack || stale_before_send {
+        if stale_before_send {
           return false;
+        }
+        let delta_target = ev
+          .get("targetEventId")
+          .and_then(|v| v.as_str())
+          .unwrap_or("");
+        if awaiting_ack {
+          // 还没收到自己那条消息的回声时，只放行「发送后新出现的消息」的增量；
+          // 一旦出现就当成本轮的回复，避免服务端改了回声 id 时永久卡在「思考中」。
+          if !self.is_fresh_after_send(delta_target, ev_ts) {
+            return false;
+          }
+          self.user_msg_acked = true;
+          self.adhoc_ack = true;
+          if self.user_msg_ack_ts.is_none() {
+            self.user_msg_ack_ts = ev_ts;
+          }
         }
         if let (Some(ack_ts), Some(ts)) = (self.user_msg_ack_ts, ev_ts) {
           if ts < ack_ts {
@@ -959,8 +997,19 @@ impl CueStreamAccumulator {
           }
           return false;
         }
-        if awaiting_ack || stale_before_send || sender != "assistant" {
+        if sender != "assistant" || stale_before_send {
           return false;
+        }
+        let pre_msg_id = ev.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if awaiting_ack {
+          if !self.is_fresh_after_send(pre_msg_id, ev_ts) {
+            return false;
+          }
+          self.user_msg_acked = true;
+          self.adhoc_ack = true;
+          if self.user_msg_ack_ts.is_none() {
+            self.user_msg_ack_ts = ev_ts;
+          }
         }
         self.record_event_id(ev, top_id);
         if ev.get("noRender").and_then(|v| v.as_bool()).unwrap_or(false)
@@ -1012,7 +1061,11 @@ impl CueStreamAccumulator {
         changed
       }
       "statusUpdate" => {
-        if awaiting_ack || stale_before_send {
+        if stale_before_send {
+          return false;
+        }
+        if awaiting_ack {
+          // 运行中状态不代表本轮的回复，保持等待回声，但不要因此丢掉后续增量判断。
           return false;
         }
         self.record_event_id(ev, top_id);
@@ -1402,6 +1455,16 @@ pub async fn send_and_stream_reply_with_meta(
       ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
       ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
     };
+  // 发送前先快照会话里已有的消息 ID：用来区分「本轮新回复」与「上一轮旧回复」，
+  // 也是 WebSocket 帧丢失时 HTTP 兼底的基准。快照失败不阻断发送。
+  let mut known_ids: HashSet<String> = HashSet::new();
+  match get_session_view(&client, cookie_header, token.as_deref(), &session_uid).await {
+    Ok((msgs, _)) => known_ids.extend(msgs.into_iter().map(|m| m.id)),
+    Err(SessionViewError::NeedsAuth(m)) => return ProtocolOutcome::NeedsAuth(m),
+    Err(SessionViewError::Other(e)) => {
+      eprintln!("[cue-ws] pre-send snapshot failed: {e}");
+    }
+  }
   let trace = std::env::var("MAAM_CUE_TRACE").as_deref() == Ok("1");
   if trace {
     eprintln!(
@@ -1455,10 +1518,17 @@ pub async fn send_and_stream_reply_with_meta(
     send_started_ms: sent_at_ms,
     ..CueStreamAccumulator::default()
   };
+  acc.known_ids = known_ids.clone();
   let total_deadline = Instant::now() + Duration::from_secs(600);
   let mut settle_grace_deadline: Option<Instant> = None;
   let mut last_activity = Instant::now();
   let mut last_emitted = String::new();
+  // 手机上的 WebSocket 帧会丢，服务端也可能不按预期回声；每 4 秒用 HTTP 对账一次。
+  const POLL_INTERVAL: Duration = Duration::from_secs(4);
+  let mut next_poll = Instant::now() + POLL_INTERVAL;
+  let mut polled_reply: Option<CueRemoteMessage> = None;
+  // 连续两次对账看到同一条、同样长度的回复才算稳定，避免把仍在生成中的半截内容当成终稿。
+  let mut last_poll_seen: Option<(String, usize)> = None;
 
   loop {
     let now = Instant::now();
@@ -1471,7 +1541,11 @@ pub async fn send_and_stream_reply_with_meta(
       }
       grace.saturating_duration_since(now)
     } else {
-      total_deadline.saturating_duration_since(now).min(Duration::from_secs(30))
+      let until_poll = next_poll.saturating_duration_since(now);
+      total_deadline
+        .saturating_duration_since(now)
+        .min(Duration::from_secs(30))
+        .min(until_poll.max(Duration::from_millis(100)))
     };
 
     match tokio::time::timeout(step_timeout, ws.next()).await {
@@ -1521,6 +1595,32 @@ pub async fn send_and_stream_reply_with_meta(
       Ok(Some(Ok(_))) => continue,
       Ok(Some(Err(_))) => break,
       Err(_) => {
+        // 这次等待到点：若到对账时间，就用 HTTP 看一眼会话里有没有新回复。
+        if Instant::now() >= next_poll {
+          next_poll = Instant::now() + POLL_INTERVAL;
+          if let Some(found) = poll_new_reply(&client, &known_ids, sent_at_ms, &session_uid, cookie_header, token.as_deref()).await {
+            let len = found.content.trim().chars().count();
+            let key = (found.id.clone(), len);
+            let stable = last_poll_seen.as_ref() == Some(&key);
+            last_poll_seen = Some(key);
+            last_activity = Instant::now();
+            if acc.combined_text().trim().is_empty() {
+              if let Some(ref tx) = progress_tx {
+                let _ = tx.send(found.content.clone());
+              }
+              last_emitted = found.content.clone();
+            }
+            if stable {
+              eprintln!(
+                "[cue-ws] http fallback picked reply id={} len={}",
+                found.id, len
+              );
+              polled_reply = Some(found);
+              break;
+            }
+            continue;
+          }
+        }
         if settle_grace_deadline.is_some() {
           break;
         }
@@ -1533,16 +1633,49 @@ pub async fn send_and_stream_reply_with_meta(
 
   let _ = ws.close(None).await;
 
+  // WebSocket 无产出时的最后一道兼底：再拉一次会话，确认是否已有本轮回复。
+  if polled_reply.is_none() && acc.combined_text().trim().is_empty() {
+    polled_reply = poll_new_reply(
+      &client,
+      &known_ids,
+      sent_at_ms,
+      &session_uid,
+      cookie_header,
+      token.as_deref(),
+    )
+    .await;
+  }
+  if let Some(found) = polled_reply {
+    let media = if found.attachments.is_empty() {
+      Vec::new()
+    } else {
+      convert_attachments_to_media(&client, cookie_header, &found.content, found.attachments).await
+    };
+    let assistant_remote_id = Some(found.id);
+    return ProtocolOutcome::Ok(CueSendResult {
+      reply: ProtocolReply {
+        text: found.content,
+        media,
+        thread_url: Some(thread_url),
+      },
+      last_event_id: None,
+      user_remote_id: acc.expected_user_msg_id.clone(),
+      assistant_remote_id,
+    });
+  }
+
   let text = acc.combined_text();
   if text.is_empty() && acc.attachments.is_empty() {
     if let Some(err) = acc.error_msg {
       return ProtocolOutcome::FallbackWebView(err);
     }
     eprintln!(
-      "[cue-ws] empty reply for session={} user_acked={} seen_running={} settled={}",
-      session_uid, acc.user_msg_acked, acc.seen_running, acc.settled
+      "[cue-ws] empty reply for session={} user_acked={} seen_running={} settled={} adhoc_ack={}",
+      session_uid, acc.user_msg_acked, acc.seen_running, acc.settled, acc.adhoc_ack
     );
-    return ProtocolOutcome::FallbackWebView("Cue 未返回有效回复".to_string());
+    return ProtocolOutcome::FallbackWebView(
+      "Cue 尚未返回可见回复（可能仍在后台生成）；稍后可用「同步回复」或重新发送".to_string(),
+    );
   }
 
   let last_event_id = acc.last_event_id.clone();
@@ -1686,6 +1819,30 @@ pub async fn fetch_session_messages(
       ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
     };
 
+  match get_session_view(&client, cookie_header, token.as_deref(), &session_uid).await {
+    Ok((msgs, latest_event_id)) => {
+      ProtocolOutcome::Ok((session_uid, thread_url, msgs, latest_event_id))
+    }
+    Err(SessionViewError::NeedsAuth(m)) => ProtocolOutcome::NeedsAuth(m),
+    Err(SessionViewError::Other(m)) => ProtocolOutcome::FallbackWebView(m),
+  }
+}
+
+pub(crate) enum SessionViewError {
+  NeedsAuth(String),
+  Other(String),
+}
+
+/// 拉取某个会话的消息列表（HTTP getSessionView，不依赖 WebSocket）。
+///
+/// iOS / Android 上的 WebSocket 帧会丢或延迟，群聊里 Cue 的回复不能只靠 WS，
+/// 这条 HTTP 路径是「回复已经生成但没有回显到界面」时的兼底。
+async fn get_session_view(
+  client: &reqwest::Client,
+  cookie_header: &str,
+  token: Option<&str>,
+  session_uid: &str,
+) -> Result<(Vec<CueRemoteMessage>, Option<String>), SessionViewError> {
   let mut last_err = None;
   for suffix in ["&layout=events", ""] {
     let url = format!(
@@ -1693,7 +1850,7 @@ pub async fn fetch_session_messages(
     );
     let resp = match client
       .get(&url)
-      .headers(cue_rpc_headers(cookie_header, token.as_deref()))
+      .headers(cue_rpc_headers(cookie_header, token))
       .send()
       .await
     {
@@ -1705,7 +1862,10 @@ pub async fn fetch_session_messages(
     };
     let status = resp.status();
     if status.as_u16() == 401 || status.as_u16() == 403 {
-      return ProtocolOutcome::NeedsAuth(format!("Cue 登录已失效 (HTTP {})", status.as_u16()));
+      return Err(SessionViewError::NeedsAuth(format!(
+        "Cue 登录已失效 (HTTP {})",
+        status.as_u16()
+      )));
     }
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -1718,11 +1878,52 @@ pub async fn fetch_session_messages(
     };
     let (msgs, latest_event_id) = parse_session_view_messages(&parsed);
     if !msgs.is_empty() || suffix.is_empty() {
-      return ProtocolOutcome::Ok((session_uid, thread_url, msgs, latest_event_id));
+      return Ok((msgs, latest_event_id));
     }
   }
 
-  ProtocolOutcome::FallbackWebView(last_err.unwrap_or_else(|| "Cue getSessionView 请求失败".to_string()))
+  Err(SessionViewError::Other(
+    last_err.unwrap_or_else(|| "Cue getSessionView 请求失败".to_string()),
+  ))
+}
+
+/// 从会话快照里挑出「本次发送后新出现的」最新一条 assistant 消息。
+///
+/// `known_ids` 是发送前会话中已存在的消息 ID；`since_ms` 是本次发送的时间。
+/// 只要服务端把回复写进了会话（哪怕 WebSocket 没推过来），这里就能捞到。
+pub fn pick_new_assistant_reply(
+  known_ids: &HashSet<String>,
+  since_ms: u64,
+  msgs: &[CueRemoteMessage],
+) -> Option<CueRemoteMessage> {
+  let floor = since_ms.saturating_sub(5_000);
+  msgs
+    .iter()
+    .filter(|m| m.role == "assistant")
+    .filter(|m| !known_ids.contains(m.id.trim()))
+    .filter(|m| m.created_at_ms == 0 || m.created_at_ms >= floor)
+    .filter(|m| !m.content.trim().is_empty() || !m.attachments.is_empty())
+    .max_by(|a, b| {
+      a.created_at_ms
+        .cmp(&b.created_at_ms)
+        .then_with(|| a.id.cmp(&b.id))
+    })
+    .cloned()
+}
+
+/// HTTP 对账：拉一次会话快照，看看有没有本轮的新回复。
+async fn poll_new_reply(
+  client: &reqwest::Client,
+  known_ids: &HashSet<String>,
+  since_ms: u64,
+  session_uid: &str,
+  cookie_header: &str,
+  token: Option<&str>,
+) -> Option<CueRemoteMessage> {
+  match get_session_view(client, cookie_header, token, session_uid).await {
+    Ok((msgs, _)) => pick_new_assistant_reply(known_ids, since_ms, &msgs),
+    Err(_) => None,
+  }
 }
 
 #[allow(dead_code)]
@@ -2119,5 +2320,110 @@ mod tests {
     });
     assert!(acc.push_frame(&delta, "s1"));
     assert_eq!(acc.combined_text(), "新角色当前回复");
+  }
+
+  fn remote_msg(id: &str, role: &str, ts: u64, content: &str) -> CueRemoteMessage {
+    CueRemoteMessage {
+      id: id.to_string(),
+      role: role.to_string(),
+      content: content.to_string(),
+      created_at_ms: ts,
+      attachments: Vec::new(),
+    }
+  }
+
+  #[test]
+  fn picks_only_new_assistant_reply_after_send() {
+    let mut known: HashSet<String> = HashSet::new();
+    known.insert("old_a".to_string());
+    let msgs = vec![
+      remote_msg("old_a", "assistant", 10_000, "上一轮的答案"),
+      remote_msg("old_u", "user", 20_000, "上一轮提问"),
+      remote_msg("new_u", "user", 50_000, "本轮提问"),
+      remote_msg("new_a", "assistant", 61_000, "本轮答案"),
+    ];
+    let picked = pick_new_assistant_reply(&known, 50_000, &msgs).expect("should pick new reply");
+    assert_eq!(picked.id, "new_a");
+    assert_eq!(picked.content, "本轮答案");
+  }
+
+  #[test]
+  fn pick_ignores_known_ids_empty_and_stale_rows() {
+    let mut known: HashSet<String> = HashSet::new();
+    known.insert("old_a".to_string());
+    known.insert("blank_a".to_string());
+    let msgs = vec![
+      remote_msg("old_a", "assistant", 99_000, "旧回复但时间较新"),
+      remote_msg("blank_a", "assistant", 99_500, "   "),
+      remote_msg("stale_a", "assistant", 1_000, "很久以前的回复"),
+      remote_msg("new_u", "user", 100_000, "本轮提问"),
+    ];
+    assert!(pick_new_assistant_reply(&known, 100_000, &msgs).is_none());
+  }
+
+  #[test]
+  fn pick_prefers_latest_when_multiple_new_replies() {
+    let known: HashSet<String> = HashSet::new();
+    let msgs = vec![
+      remote_msg("a1", "assistant", 51_000, "第一段"),
+      remote_msg("a2", "assistant", 58_000, "第二段（更新）"),
+    ];
+    let picked = pick_new_assistant_reply(&known, 50_000, &msgs).unwrap();
+    assert_eq!(picked.id, "a2");
+  }
+
+  #[test]
+  fn new_message_id_bypasses_missing_echo() {
+    // 服务端没有按预期回声（user_msg_acked 永远为 false）时，
+    // 只要出现发送前不存在的消息，也要能收到它的内容。
+    let mut acc = CueStreamAccumulator {
+      expected_user_msg_id: Some("u_local".to_string()),
+      send_started_ms: 50_000,
+      ..CueStreamAccumulator::default()
+    };
+    acc.known_ids.insert("old_a".to_string());
+
+    let stale = serde_json::json!({
+      "type": "event",
+      "sessionId": "s1",
+      "event": { "type": "chat", "id": "old_a", "sender": "assistant", "timestamp": 40_000, "content": "旧回复" }
+    });
+    assert!(!acc.push_frame(&stale, "s1"));
+    assert_eq!(acc.combined_text(), "");
+
+    let fresh = serde_json::json!({
+      "type": "event",
+      "sessionId": "s1",
+      "event": { "type": "chat", "id": "a_fresh", "sender": "assistant", "timestamp": 55_000, "content": "本轮回复" }
+    });
+    assert!(acc.push_frame(&fresh, "s1"));
+    assert_eq!(acc.combined_text(), "本轮回复");
+    assert!(acc.user_msg_acked);
+    assert!(acc.adhoc_ack);
+  }
+
+  #[test]
+  fn fresh_chat_delta_already_in_known_ids_stays_blocked() {
+    let mut acc = CueStreamAccumulator {
+      expected_user_msg_id: Some("u_local".to_string()),
+      send_started_ms: 50_000,
+      ..CueStreamAccumulator::default()
+    };
+    acc.known_ids.insert("a_old".to_string());
+    let delta = serde_json::json!({
+      "type": "event",
+      "sessionId": "s1",
+      "event": {
+        "type": "chatDelta",
+        "id": "d_old",
+        "targetEventId": "a_old",
+        "sender": "assistant",
+        "timestamp": 55_000,
+        "delta": { "content": "旧消息还在输出" }
+      }
+    });
+    assert!(!acc.push_frame(&delta, "s1"));
+    assert_eq!(acc.combined_text(), "");
+    assert!(!acc.user_msg_acked);
   }
 }

@@ -23012,6 +23012,30 @@ impl SessionManager {
           ts,
         )?;
 
+        // 手机端：网页账号无法在群聊里自动执行（没有多标签 WebView 注入），
+        // 必须在建卡片前就过滤掉并立刻告知，而不是让它们挂「候场中」几十秒再报错。
+        #[cfg(not(desktop))]
+        let target_accounts = {
+          let mut kept = target_accounts;
+          let skipped: Vec<String> = kept
+            .iter()
+            .filter(|(key, _, _)| !Self::mobile_member_can_execute_locked(&locked, key))
+            .map(|(_, alias, _)| alias.clone())
+            .collect();
+          kept.retain(|(key, _, _)| Self::mobile_member_can_execute_locked(&locked, key));
+          if kept.is_empty() {
+            return Err("手机端群聊只支持协议账号（Cue / 小豆 / Dot / Hark / Muse）与 API 成员；网页账号请在桌面端参与，或单独打开该账号对话。".to_string());
+          }
+          if !skipped.is_empty() {
+            locked.notice = Some(format!(
+              "已跳过 {} 个网页账号（仅桌面端群聊）：{}",
+              skipped.len(),
+              skipped.join("、")
+            ));
+          }
+          kept
+        };
+
         let workflow_mode = locked.store.group_chats[g_idx].workflow_mode;
         let user_id = Uuid::new_v4().hyphenated().to_string();
         let target_keys: Vec<AccountKey> =
@@ -23368,6 +23392,15 @@ impl SessionManager {
           return Err("该成员当前未登录或配置不可用，请先检查成员状态".to_string());
         }
 
+        // 手机端：网页账号不能自动执行，直接拒绝（不进入「候场中」几十秒再报错）。
+        #[cfg(not(desktop))]
+        if !Self::mobile_member_can_execute_locked(&locked, &member_key) {
+          return Err(
+            "网页账号仅支持桌面端群聊；手机端请单独打开该账号对话，或改用 API 成员 / 协议账号（Cue / 小豆 / Dot / Hark / Muse）。"
+              .to_string(),
+          );
+        }
+
         let (user_msg_id, raw_content) = locked.store.group_chats[g_idx].messages[..msg_idx]
           .iter()
           .rev()
@@ -23428,535 +23461,167 @@ impl SessionManager {
       Ok(snap)
   }
 
-  /// 移动端群聊：只调度 OpenAI 兼容 API 成员；网页账号与本地 CLI 仍需桌面端。
-  #[cfg(not(desktop))]
-  async fn send_group_message_mobile(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    group_id: String,
-    content: String,
-    target_members: Option<Vec<AccountKey>>,
-    auto_channels: Option<Vec<String>>,
-  ) -> Result<ManagerSnapshot, String> {
-    let _ = auto_channels;
-    let trimmed = content.trim().to_string();
-    if trimmed.is_empty() {
-      return Err("发送内容不能为空".to_string());
-    }
-    if trimmed.chars().count() > 4000 {
-      return Err("单条群聊消息不能超过 4000 字".to_string());
-    }
-
-    let (snap, jobs, user_msg_id) = {
-      let mut locked = self.inner.lock().await;
-      if !locked.conflicts.is_empty() {
-        return Err("存在 UUID 归属冲突，请先处理冲突后再发消息".to_string());
-      }
-      let g_idx = locked
-        .store
-        .group_chats
-        .iter()
-        .position(|g| g.id == group_id)
-        .ok_or_else(|| "未找到对应的群聊".to_string())?;
-      let eligible_members = Self::collect_group_eligible_members_locked(&locked, g_idx);
-      if eligible_members.is_empty() {
-        return Err("没有可用的群聊成员（请先登录账号或添加 API 成员）".to_string());
-      }
-      let ts = now_ms();
-      let targets = Self::resolve_group_dispatch_targets_locked(
-        &mut locked,
-        &group_id,
-        &trimmed,
-        &eligible_members,
-        target_members,
-        None,
-        ts,
-      )?;
-      let api_keys: Vec<AccountKey> = locked
-        .store
-        .external_agents
-        .iter()
-        .filter(|e| e.kind == ExternalAgentKind::OpenaiApi)
-        .map(|e| e.account_key())
-        .collect();
-      let protocol_keys: Vec<AccountKey> = targets
-        .iter()
-        .map(|(key, _, _)| key.clone())
-        .filter(|key| !api_keys.contains(key) && Self::mobile_member_can_execute_locked(&locked, key))
-        .collect();
-      if protocol_keys.is_empty() && !targets.iter().any(|(key, _, _)| api_keys.contains(key)) {
-        return Err(
-          "手机端只能自动执行 API 成员或已开启协议直连的账号（Cue / 小豆 / Dot / Hark / Muse）；网页账号可以单独打开对话，但不参与自动接力。请先在「API/CLI」里添加免费 API 成员，或改用协议账号。"
-            .to_string(),
-        );
-      }
-
-      let user_id = Uuid::new_v4().hyphenated().to_string();
-      let target_keys: Vec<AccountKey> = targets.iter().map(|(key, _, _)| key.clone()).collect();
-      locked.store.group_chats[g_idx]
-        .messages
-        .push(GroupChatMessage {
-          id: user_id.clone(),
-          role: "user".to_string(),
-          sender: None,
-          sender_name: "我".to_string(),
-          content: trimmed.clone(),
-          created_at_ms: ts,
-          status: GroupReplyStatus::Done,
-          targets: target_keys,
-          error: None,
-          stage_label: None,
-          hop_depth: 0,
-          auto_routed_channel: None,
-          media: Vec::new(),
-          pending_approval: None,
-          remote_id: None,
-          ..Default::default()
-        });
-
-      let mut jobs: Vec<(AccountKey, String, bool)> = Vec::new();
-      for (offset, (member_key, alias, _channel)) in targets.into_iter().enumerate() {
-        let reply_id = Uuid::new_v4().hyphenated().to_string();
-        let is_api_member = api_keys.contains(&member_key);
-        let is_protocol_member = !is_api_member && protocol_keys.contains(&member_key);
-        let (status, error) = if is_api_member || is_protocol_member {
-          (GroupReplyStatus::Queued, None)
-        } else {
-          (
-            GroupReplyStatus::Error,
-            Some(
-              "网页账号仅桌面版可自动执行；手机端可单独打开该账号对话，或改用 API / 协议成员"
-                .to_string(),
-            ),
-          )
-        };
-        locked.store.group_chats[g_idx]
-          .messages
-          .push(GroupChatMessage {
-            id: reply_id.clone(),
-            role: "assistant".to_string(),
-            sender: Some(member_key.clone()),
-            sender_name: alias,
-            content: String::new(),
-            created_at_ms: ts + (offset as u64) + 1,
-            status,
-            targets: Vec::new(),
-            error,
-            stage_label: None,
-            hop_depth: 0,
-            auto_routed_channel: None,
-            media: Vec::new(),
-            pending_approval: None,
-            remote_id: None,
-            ..Default::default()
-          });
-        if is_api_member {
-          jobs.push((member_key, reply_id, false));
-        } else if is_protocol_member {
-          jobs.push((member_key, reply_id, true));
-        }
-      }
-
-      {
-        let msgs = &mut locked.store.group_chats[g_idx].messages;
-        if msgs.len() > 120 {
-          let excess = msgs.len() - 120;
-          msgs.drain(..excess);
-        }
-      }
-
-      save_store_atomic(&locked.store_path, &locked.store)?;
-      (Self::snapshot_from_locked(&locked), jobs, user_id)
-    };
-
-    self.emit_snapshot(app, &snap);
-
-    let mgr = Arc::clone(self);
-    let app_handle = app.clone();
-    let gid = group_id.clone();
-    let uid = user_msg_id.clone();
-    let raw = trimmed.clone();
-    tauri::async_runtime::spawn(async move {
-      for (member_key, msg_id, is_protocol) in jobs {
-        if is_protocol {
-          mgr
-            .run_mobile_protocol_turn(&app_handle, &gid, &member_key, &msg_id, &uid, &raw)
-            .await;
-        } else {
-          mgr
-            .run_mobile_group_turn(&app_handle, &gid, &member_key, &msg_id, &uid, &raw)
-            .await;
-        }
-      }
-    });
-
-    Ok(snap)
-  }
-
-  #[cfg(not(desktop))]
-  async fn retry_group_message_mobile(
+  /// 群聊里 Cue 成员的「同步回复」：直接读 Cue 会话快照把最新一条回复写回卡片。
+  ///
+  /// 场景：Cue 的回复已经生成（甚至已弹通知），但群聊卡片因为 WebSocket 帧
+  /// 丢失或回声 ID 不一致而停在「思考中」/「发送受阻」。这条路径不重发消息。
+  async fn sync_cue_group_reply(
     self: &Arc<Self>,
     app: &AppHandle,
     group_id: String,
     msg_id: String,
   ) -> Result<ManagerSnapshot, String> {
-    let (snap, member_key, user_msg_id, raw_content) = {
-      let mut locked = self.inner.lock().await;
-      if !locked.conflicts.is_empty() {
-        return Err("存在 UUID 归属冲突，请先处理冲突后再重试".to_string());
-      }
+    let (member_key, proxy_url, bound_thread_url, since_ms) = {
+      let locked = self.inner.lock().await;
       let g_idx = locked
         .store
         .group_chats
         .iter()
         .position(|g| g.id == group_id)
         .ok_or_else(|| "未找到对应的群聊".to_string())?;
-      let msg_idx = locked.store.group_chats[g_idx]
+      let g = &locked.store.group_chats[g_idx];
+      let msg_idx = g
         .messages
         .iter()
         .position(|m| m.id == msg_id && m.role == "assistant")
-        .ok_or_else(|| "未找到可重试的回复消息".to_string())?;
-
-      let (member_key, msg_status) = {
-        let target = &locked.store.group_chats[g_idx].messages[msg_idx];
-        (
-          target
-            .sender
-            .clone()
-            .ok_or_else(|| "找不到该消息对应的成员".to_string())?,
-          target.status,
-        )
-      };
-      if !matches!(
-        msg_status,
-        GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
-      ) {
-        return Err("仅支持对失败或待授权的消息点击重试".to_string());
+        .ok_or_else(|| "未找到可同步的回复消息".to_string())?;
+      let m = &g.messages[msg_idx];
+      if m.status == GroupReplyStatus::Queued {
+        return Err("该消息还在排队，请稍候再同步".to_string());
       }
-      let can_execute = Self::mobile_member_can_execute_locked(&locked, &member_key);
-      if !can_execute {
-        return Err(
-          "该成员在手机端不能自动执行（网页账号仅桌面版可用）；请改用 API 成员或已开启协议直连的账号"
-            .to_string(),
-        );
+      let member_key = m
+        .sender
+        .clone()
+        .ok_or_else(|| "找不到该消息对应的成员".to_string())?;
+      if !member_key.provider_id.is_cue() {
+        return Err("该成员不支持从会话同步回复".to_string());
       }
-
-      let (user_msg_id, raw_content) = locked.store.group_chats[g_idx].messages[..msg_idx]
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == member_key.provider_id && a.uuid == member_key.uuid)
+        .ok_or_else(|| "该 Cue 账号已被移除".to_string())?;
+      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)
+        .ok()
+        .flatten();
+      let bound = g
+        .thread_bindings
+        .iter()
+        .find(|tb| tb.member == member_key)
+        .map(|tb| tb.thread_url.clone())
+        .or_else(|| {
+          let aid = g
+            .member_roles
+            .iter()
+            .find(|mr| mr.member == member_key)
+            .and_then(|mr| mr.cue_agent_uid.as_deref())?;
+          acc
+            .cue_agents
+            .iter()
+            .find(|p| p.agent_uid == aid)
+            .map(|p| format!("https://cue.im/chat/{}", p.session_uid))
+        });
+      let since_ms = g.messages[..msg_idx]
         .iter()
         .rev()
-        .find(|m| m.role == "user" && !m.content.trim().is_empty())
-        .map(|m| (m.id.clone(), m.content.clone()))
-        .ok_or_else(|| "找不到对应的原始提问消息，请重新发送".to_string())?;
+        .find(|x| x.role == "user")
+        .map(|x| x.created_at_ms)
+        .unwrap_or(m.created_at_ms);
+      (member_key, proxy_url, bound, since_ms)
+    };
 
-      {
-        let msg_mut = &mut locked.store.group_chats[g_idx].messages[msg_idx];
-        msg_mut.status = GroupReplyStatus::Queued;
-        msg_mut.content.clear();
-        msg_mut.error = None;
+    let cookie_header = self
+      .read_protocol_cookie_header_for_key(app, &member_key)
+      .await
+      .unwrap_or_default();
+    if cookie_header.trim().is_empty() {
+      return Err("未读取到 Cue 登录凭据，请重新授权".to_string());
+    }
+
+    let msgs = match crate::protocol_cue::fetch_session_messages(
+      proxy_url.as_ref(),
+      &cookie_header,
+      bound_thread_url.as_deref(),
+    )
+    .await
+    {
+      crate::protocol_client::ProtocolOutcome::Ok((_, _, msgs, _)) => msgs,
+      crate::protocol_client::ProtocolOutcome::NeedsAuth(m) => return Err(m),
+      crate::protocol_client::ProtocolOutcome::FallbackWebView(m) => return Err(m),
+      crate::protocol_client::ProtocolOutcome::NeedsApproval { .. } => {
+        return Err("当前操作需要授权确认".to_string())
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
-      (
-        Self::snapshot_from_locked(&locked),
-        member_key,
-        user_msg_id,
-        raw_content,
-      )
+    };
+
+    let floor = since_ms.saturating_sub(5_000);
+    let found = msgs
+      .iter()
+      .filter(|m| m.role == "assistant")
+      .filter(|m| m.created_at_ms == 0 || m.created_at_ms >= floor)
+      .filter(|m| !m.content.trim().is_empty())
+      .max_by(|a, b| {
+        a.created_at_ms
+          .cmp(&b.created_at_ms)
+          .then_with(|| a.id.cmp(&b.id))
+      })
+      .cloned()
+      .ok_or_else(|| "Cue 会话里还没有本轮可见回复，请稍后再试".to_string())?;
+
+    let media = if found.attachments.is_empty() {
+      Vec::new()
+    } else {
+      match crate::protocol_client::build_protocol_http_client(proxy_url.as_ref(), 20) {
+        Ok(client) => {
+          crate::protocol_cue::convert_attachments_to_media(
+            &client,
+            &cookie_header,
+            &found.content,
+            found.attachments.clone(),
+          )
+          .await
+        }
+        Err(_) => Vec::new(),
+      }
+    };
+
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let g = locked
+        .store
+        .group_chats
+        .iter_mut()
+        .find(|g| g.id == group_id)
+        .ok_or_else(|| "未找到对应的群聊".to_string())?;
+      let m = g
+        .messages
+        .iter_mut()
+        .find(|m| m.id == msg_id && m.role == "assistant")
+        .ok_or_else(|| "未找到可同步的回复消息".to_string())?;
+      let prev_status = m.status;
+      let prev_content = std::mem::replace(&mut m.content, found.content.clone());
+      let prev_error = m.error.take();
+      m.status = GroupReplyStatus::Done;
+      m.remote_id = Some(found.id.clone());
+      m.duration_ms = None;
+      if !media.is_empty() {
+        m.media = media.clone();
+      }
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+        if let Some(g_rev) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+          if let Some(m_rev) = g_rev.messages.iter_mut().find(|m| m.id == msg_id) {
+            m_rev.status = prev_status;
+            m_rev.content = prev_content;
+            m_rev.error = prev_error;
+          }
+        }
+        return Err(err);
+      }
+      Self::snapshot_from_locked(&locked)
     };
 
     self.emit_snapshot(app, &snap);
-
-    let mgr = Arc::clone(self);
-    let app_handle = app.clone();
-    let gid = group_id.clone();
-    let mid = msg_id.clone();
-    tauri::async_runtime::spawn(async move {
-      let is_api_member = {
-        let locked = mgr.inner.lock().await;
-        locked
-          .store
-          .external_agents
-          .iter()
-          .any(|e| e.account_key() == member_key && e.kind == ExternalAgentKind::OpenaiApi)
-      };
-      if is_api_member {
-        mgr
-          .run_mobile_group_turn(
-            &app_handle,
-            &gid,
-            &member_key,
-            &mid,
-            &user_msg_id,
-            &raw_content,
-          )
-          .await;
-      } else {
-        mgr
-          .run_mobile_protocol_turn(
-            &app_handle,
-            &gid,
-            &member_key,
-            &mid,
-            &user_msg_id,
-            &raw_content,
-          )
-          .await;
-      }
-    });
-
     Ok(snap)
-  }
-
-  #[cfg(not(desktop))]
-  async fn run_mobile_group_turn(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    group_id: &str,
-    member_key: &AccountKey,
-    msg_id: &str,
-    user_msg_id: &str,
-    raw_user_content: &str,
-  ) {
-    let (agent, system_section, user_section) = {
-      let locked = self.inner.lock().await;
-      let agent = locked
-        .store
-        .external_agents
-        .iter()
-        .find(|e| e.account_key() == *member_key)
-        .cloned();
-      let (system_section, user_section) = Self::build_mobile_turn_prompt(
-        &locked,
-        group_id,
-        member_key,
-        user_msg_id,
-        raw_user_content,
-      );
-      (agent, system_section, user_section)
-    };
-
-    let Some(agent) = agent else {
-      self
-        .update_group_message_state(
-          app,
-          group_id,
-          msg_id,
-          GroupReplyStatus::Error,
-          None,
-          Some(Some("API 成员不存在或已被移除".to_string())),
-          true,
-        )
-        .await;
-      return;
-    };
-
-    if !self
-      .update_group_message_state(
-        app,
-        group_id,
-        msg_id,
-        GroupReplyStatus::Sending,
-        None,
-        Some(None),
-        true,
-      )
-      .await
-    {
-      return;
-    }
-
-    let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let mgr_prog = Arc::clone(self);
-    let app_prog = app.clone();
-    let gid_prog = group_id.to_string();
-    let mid_prog = msg_id.to_string();
-    let fwd_handle = tauri::async_runtime::spawn(async move {
-      while let Some(partial) = prog_rx.recv().await {
-        let _ = mgr_prog
-          .update_group_message_state(
-            &app_prog,
-            &gid_prog,
-            &mid_prog,
-            GroupReplyStatus::Streaming,
-            Some(partial),
-            None,
-            false,
-          )
-          .await;
-      }
-    });
-
-    let result =
-      group_transport::execute_openai_api_turn(&agent, &system_section, &user_section, |partial| {
-        let _ = prog_tx.send(partial);
-      })
-      .await;
-
-    drop(prog_tx);
-    let _ = fwd_handle.await;
-
-    match result {
-      Ok(text) => {
-        self
-          .update_group_message_state(
-            app,
-            group_id,
-            msg_id,
-            GroupReplyStatus::Done,
-            Some(text),
-            Some(None),
-            true,
-          )
-          .await;
-      }
-      Err(err) => {
-        self
-          .update_group_message_state(
-            app,
-            group_id,
-            msg_id,
-            GroupReplyStatus::Error,
-            None,
-            Some(Some(err)),
-            true,
-          )
-          .await;
-      }
-    }
-  }
-
-  /// 手机端执行协议成员（Cue / 小豆 / Dot / Hark / Muse）的一轮发言。
-  /// 协议通道可用时与桌面端完全一致；不可用时给出明确原因，而不是留一个转圈。
-  #[cfg(not(desktop))]
-  async fn run_mobile_protocol_turn(
-    self: &Arc<Self>,
-    app: &AppHandle,
-    group_id: &str,
-    member_key: &AccountKey,
-    msg_id: &str,
-    user_msg_id: &str,
-    raw_user_content: &str,
-  ) {
-    let res = self
-      .try_protocol_member_turn(
-        app,
-        group_id,
-        member_key,
-        msg_id,
-        user_msg_id,
-        raw_user_content,
-        None,
-        None,
-        None,
-        0,
-      )
-      .await;
-    if res.is_none() {
-      self
-        .update_group_message_state(
-          app,
-          group_id,
-          msg_id,
-          GroupReplyStatus::Error,
-          None,
-          Some(Some(
-            "该账号未开启协议直连，手机端无法自动执行；请到设置里开启「协议直连」，或改用 API 成员"
-              .to_string(),
-          )),
-          true,
-        )
-        .await;
-    }
-  }
-
-  #[cfg(not(desktop))]
-  fn build_mobile_turn_prompt(
-    locked: &InnerState,
-    group_id: &str,
-    member_key: &AccountKey,
-    user_msg_id: &str,
-    raw_user_content: &str,
-  ) -> (String, String) {
-    let Some(group) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
-      return (String::new(), raw_user_content.trim().to_string());
-    };
-    let member_pairs: Vec<(AccountKey, String)> = group
-      .members
-      .iter()
-      .filter_map(|m| Self::resolve_member_alias_locked(locked, m).map(|alias| (m.clone(), alias)))
-      .collect();
-    let clean_question = Self::strip_routing_mentions(raw_user_content, &member_pairs);
-
-    let mut system_sections: Vec<String> = Vec::new();
-    let member_role = group
-      .member_roles
-      .iter()
-      .find(|r| &r.member == member_key)
-      .map(|r| r.role.trim())
-      .filter(|r| !r.is_empty());
-    if let Some(role) = member_role {
-      system_sections.push(format!(
-        "[回答视角偏好]\n请重点从「{role}」视角进行分析与解答。"
-      ));
-    }
-    let ctx_snip: String = group.shared_context.trim().chars().take(3000).collect();
-    if !ctx_snip.trim().is_empty() {
-      system_sections.push(format!("[背景资料]\n{}", ctx_snip.trim()));
-    }
-    let skill_lines: Vec<String> = group
-      .shared_skills
-      .iter()
-      .filter(|s| s.enabled)
-      .map(|s| format!("- 《{}》：{}", s.name.trim(), s.content.trim()))
-      .collect();
-    if !skill_lines.is_empty() {
-      let joined: String = skill_lines.join("\n").chars().take(3000).collect();
-      system_sections.push(format!("[输出规范]\n{joined}"));
-    }
-
-    let cutoff = group
-      .messages
-      .iter()
-      .position(|m| m.id == user_msg_id)
-      .unwrap_or(group.messages.len());
-    let mut history: Vec<String> = group.messages[..cutoff]
-      .iter()
-      .rev()
-      .filter(|m| {
-        m.id != user_msg_id && m.status == GroupReplyStatus::Done && !m.content.trim().is_empty()
-      })
-      .take(6)
-      .map(|m| {
-        if m.role == "user" {
-          let question = Self::strip_routing_mentions(&m.content, &member_pairs);
-          format!(
-            "- 提问: {}",
-            question.trim().chars().take(200).collect::<String>()
-          )
-        } else {
-          let speaker = m
-            .sender
-            .as_ref()
-            .and_then(|sk| Self::resolve_member_alias_locked(locked, sk))
-            .unwrap_or_else(|| m.sender_name.clone());
-          format!(
-            "- 参考（{speaker}）: {}",
-            m.content.trim().chars().take(320).collect::<String>()
-          )
-        }
-      })
-      .collect();
-    history.reverse();
-
-    let mut user_sections: Vec<String> = Vec::new();
-    if !history.is_empty() {
-      user_sections.push(format!("[上文纪要]\n{}", history.join("\n")));
-    }
-    user_sections.push(format!(
-      "[当前问题]\n{}\n（请直接回答「当前问题」，不要复述上方方括号标题）",
-      clean_question.trim()
-    ));
-
-    (system_sections.join("\n\n"), user_sections.join("\n\n"))
   }
 
   pub async fn sync_group_message_reply(
@@ -23965,10 +23630,30 @@ impl SessionManager {
     group_id: String,
     msg_id: String,
   ) -> Result<ManagerSnapshot, String> {
+    // Cue 走原生协议：不依赖 WebView，手机端/桌面端都可以直接从会话快照同步。
+    let cue_member = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| {
+          g.messages
+            .iter()
+            .find(|m| m.id == msg_id && m.role == "assistant")
+        })
+        .and_then(|m| m.sender.clone())
+        .filter(|k| k.provider_id.is_cue())
+    };
+    if cue_member.is_some() {
+      return self.sync_cue_group_reply(app, group_id, msg_id).await;
+    }
+
     #[cfg(not(desktop))]
     {
       let _ = (app, group_id, msg_id);
-      Err("同步回复仅支持桌面端".to_string())
+      Err("同步回复仅支持桌面端（Cue 成员除外）".to_string())
     }
 
     #[cfg(desktop)]
