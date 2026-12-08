@@ -3,9 +3,11 @@ use crate::protocol_client::{
   ProtocolReply,
 };
 use crate::storage::{GroupMediaAttachment, QuotaDetail};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_tungstenite::tungstenite::{
   client::IntoClientRequest, http::HeaderValue, Message,
@@ -43,6 +45,16 @@ fn now_ms() -> u64 {
     .duration_since(UNIX_EPOCH)
     .map(|d| d.as_millis() as u64)
     .unwrap_or(0)
+}
+
+/// Cue 的事件时间戳在网页端是毫秒，但接口不同分支偶尔给秒。
+/// 不统一的话「发送之后的新回复」这条过滤会把真实回复当成陈年旧消息丢掉。
+pub(crate) fn normalize_ts_ms(ts: u64) -> u64 {
+  if ts > 0 && ts < 100_000_000_000 {
+    ts.saturating_mul(1000)
+  } else {
+    ts
+  }
 }
 
 fn decode_cookie_value(raw: &str) -> String {
@@ -920,7 +932,10 @@ impl CueStreamAccumulator {
 
   fn push_single_event(&mut self, ev: &serde_json::Map<String, Value>, top_id: Option<&str>) -> bool {
     let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    let ev_ts = ev.get("timestamp").and_then(|v| v.as_u64());
+    let ev_ts = ev
+      .get("timestamp")
+      .and_then(|v| v.as_u64())
+      .map(normalize_ts_ms);
     let awaiting_ack = self.expected_user_msg_id.is_some() && !self.user_msg_acked;
     let stale_before_send = self.send_started_ms > 0
       && ev_ts.is_some_and(|ts| ts < self.send_started_ms.saturating_sub(2_000));
@@ -1519,116 +1534,41 @@ pub async fn send_and_stream_reply_with_meta(
     ..CueStreamAccumulator::default()
   };
   acc.known_ids = known_ids.clone();
-  let total_deadline = Instant::now() + Duration::from_secs(600);
-  let mut settle_grace_deadline: Option<Instant> = None;
-  let mut last_activity = Instant::now();
-  let mut last_emitted = String::new();
   // 手机上的 WebSocket 帧会丢，服务端也可能不按预期回声；每 4 秒用 HTTP 对账一次。
-  const POLL_INTERVAL: Duration = Duration::from_secs(4);
-  let mut next_poll = Instant::now() + POLL_INTERVAL;
-  let mut polled_reply: Option<CueRemoteMessage> = None;
-  // 连续两次对账看到同一条、同样长度的回复才算稳定，避免把仍在生成中的半截内容当成终稿。
-  let mut last_poll_seen: Option<(String, usize)> = None;
-
-  loop {
-    let now = Instant::now();
-    if now >= total_deadline {
-      break;
-    }
-    let step_timeout = if let Some(grace) = settle_grace_deadline {
-      if now >= grace {
-        break;
-      }
-      grace.saturating_duration_since(now)
-    } else {
-      let until_poll = next_poll.saturating_duration_since(now);
-      total_deadline
-        .saturating_duration_since(now)
-        .min(Duration::from_secs(30))
-        .min(until_poll.max(Duration::from_millis(100)))
-    };
-
-    match tokio::time::timeout(step_timeout, ws.next()).await {
-      Ok(Some(Ok(Message::Text(t)))) => {
-        last_activity = Instant::now();
-        if trace {
-          eprintln!("[cue-trace] ws-in: {}", &t[..t.len().min(500)]);
-        }
-        if t == "2" {
-          let _ = ws.send(Message::Text("3".into())).await;
-          continue;
-        }
-        if let Some(("message", payload)) = parse_socketio_event_payload(&t) {
-          let changed = acc.push_frame(&payload, &session_uid);
-          if changed {
-            let cur = acc.combined_text();
-            if !cur.is_empty() && cur != last_emitted {
-              last_emitted = cur.clone();
-              if let Some(ref tx) = progress_tx {
-                let _ = tx.send(cur);
-              }
-            }
-          }
-          if acc.settled {
-            if settle_grace_deadline.is_none() {
-              let cur = acc.combined_text();
-              if cur.is_empty() && acc.attachments.is_empty() {
-                settle_grace_deadline = Some(Instant::now() + Duration::from_millis(800));
-              } else {
-                settle_grace_deadline = Some(Instant::now() + Duration::from_millis(600));
-              }
-            }
-          } else {
-            settle_grace_deadline = None;
-          }
-        }
-      }
-      Ok(Some(Ok(Message::Ping(p)))) => {
-        last_activity = Instant::now();
-        let _ = ws.send(Message::Pong(p)).await;
-      }
-      Ok(Some(Ok(Message::Pong(_)))) => {
-        last_activity = Instant::now();
-        continue;
-      }
-      Ok(Some(Ok(Message::Close(_)))) | Ok(None) => break,
-      Ok(Some(Ok(_))) => continue,
-      Ok(Some(Err(_))) => break,
-      Err(_) => {
-        // 这次等待到点：若到对账时间，就用 HTTP 看一眼会话里有没有新回复。
-        if Instant::now() >= next_poll {
-          next_poll = Instant::now() + POLL_INTERVAL;
-          if let Some(found) = poll_new_reply(&client, &known_ids, sent_at_ms, &session_uid, cookie_header, token.as_deref()).await {
-            let len = found.content.trim().chars().count();
-            let key = (found.id.clone(), len);
-            let stable = last_poll_seen.as_ref() == Some(&key);
-            last_poll_seen = Some(key);
-            last_activity = Instant::now();
-            if acc.combined_text().trim().is_empty() {
-              if let Some(ref tx) = progress_tx {
-                let _ = tx.send(found.content.clone());
-              }
-              last_emitted = found.content.clone();
-            }
-            if stable {
-              eprintln!(
-                "[cue-ws] http fallback picked reply id={} len={}",
-                found.id, len
-              );
-              polled_reply = Some(found);
-              break;
-            }
-            continue;
-          }
-        }
-        if settle_grace_deadline.is_some() {
-          break;
-        }
-        if last_activity.elapsed() >= Duration::from_secs(90) {
-          break;
-        }
-      }
-    }
+  // v0.6.3 的真机问题：Socket.IO 几乎不停地在推帧（"2" 心跳、别的会话的帧），
+  // 旧写法只在「等帧超时」时才去对账，于是对账被心跳永久饿死，卡片一直停在「思考中」。
+  // 现在对账是一条独立的 tokio::select! 分支，与心跳/帧完全解耦。
+  let params = CueDriveParams {
+    trace,
+    ..CueDriveParams::default()
+  };
+  let mut poller = HttpCueReplyPoller {
+    client: &client,
+    known_ids: &known_ids,
+    sent_at_ms,
+    session_uid: &session_uid,
+    cookie_header,
+    token: token.as_deref(),
+  };
+  let driven = drive_cue_reply_loop(
+    &mut ws,
+    &mut acc,
+    &session_uid,
+    progress_tx.as_ref(),
+    &params,
+    &mut poller,
+  )
+  .await;
+  let mut polled_reply: Option<CueRemoteMessage> = driven.polled_reply;
+  if params.trace {
+    eprintln!(
+      "[cue-ws] drive loop done: polls={} idle_timeout={} total_timeout={} polled={} ws_text_len={}",
+      driven.poll_count,
+      driven.idle_timed_out,
+      driven.total_timed_out,
+      polled_reply.is_some(),
+      acc.combined_text().chars().count()
+    );
   }
 
   let _ = ws.close(None).await;
@@ -1694,6 +1634,255 @@ pub async fn send_and_stream_reply_with_meta(
   })
 }
 
+/// HTTP 对账的抽象：真机用 `HttpCueReplyPoller`（getSessionView），单测用计数桩，
+/// 这样「对账会不会被心跳饿死」就能在没有网络的情况下被证明。
+type CuePollFuture<'a> =
+  Pin<Box<dyn Future<Output = Option<CueRemoteMessage>> + Send + 'a>>;
+
+trait CueReplyPoller {
+  fn poll_reply(&mut self) -> CuePollFuture<'_>;
+}
+
+struct HttpCueReplyPoller<'a> {
+  client: &'a reqwest::Client,
+  known_ids: &'a HashSet<String>,
+  sent_at_ms: u64,
+  session_uid: &'a str,
+  cookie_header: &'a str,
+  token: Option<&'a str>,
+}
+
+impl CueReplyPoller for HttpCueReplyPoller<'_> {
+  fn poll_reply(&mut self) -> CuePollFuture<'_> {
+    let client = self.client;
+    let known_ids = self.known_ids;
+    let since_ms = self.sent_at_ms;
+    let session_uid = self.session_uid;
+    let cookie_header = self.cookie_header;
+    let token = self.token;
+    Box::pin(async move {
+      poll_new_reply(client, known_ids, since_ms, session_uid, cookie_header, token).await
+    })
+  }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CueDriveParams {
+  /// HTTP 对账的固定间隔。
+  pub poll_interval: Duration,
+  /// 多久没有任何「真内容变化」就认输（心跳、空对账都不算活动）。
+  pub idle_timeout: Duration,
+  /// 整个轮次的硬上限。
+  pub total_timeout: Duration,
+  /// 服务端说「停」之后再多等一会儿，收齐最后几个增量。
+  pub settle_grace_with_text: Duration,
+  pub settle_grace_empty: Duration,
+  pub trace: bool,
+}
+
+impl Default for CueDriveParams {
+  fn default() -> Self {
+    Self {
+      poll_interval: Duration::from_secs(4),
+      idle_timeout: Duration::from_secs(90),
+      total_timeout: Duration::from_secs(600),
+      settle_grace_with_text: Duration::from_millis(600),
+      settle_grace_empty: Duration::from_millis(800),
+      trace: false,
+    }
+  }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CueDriveOutcome {
+  pub polled_reply: Option<CueRemoteMessage>,
+  pub idle_timed_out: bool,
+  pub total_timed_out: bool,
+  pub poll_count: usize,
+}
+
+/// 这条帧是否真的来自本轮会话（心跳、别的会话的帧一律不算）。
+fn is_session_liveness_frame(payload: &Value, session_uid: &str) -> bool {
+  if let Some(sid) = payload.get("sessionId").and_then(|v| v.as_str()) {
+    if !sid.is_empty() && sid != session_uid {
+      return false;
+    }
+  }
+  if payload.get("type").and_then(|v| v.as_str()) == Some("agent_error") {
+    return true;
+  }
+  matches!(
+    payload
+      .get("event")
+      .and_then(|e| e.get("type"))
+      .and_then(|v| v.as_str()),
+    Some("chat") | Some("chatDelta") | Some("statusUpdate")
+  )
+}
+
+/// 一边读 WebSocket，一边按固定间隔做 HTTP 对账。
+///
+/// 关键点：对账（`poll_reply`）跑在 `tokio::select!` 的独立分支上，
+/// 不再依赖「等帧超时」这个前提；`biased` 让计时器优先于持续涌入的心跳帧。
+/// 同理，`idle_deadline` 只在 `push_frame` 真的改写了内容或对账看到新内容时才后移，
+/// 所以即使 Socket.IO 每 50ms 来一帧 `"2"`，两件兼底都照常生效。
+async fn drive_cue_reply_loop<S, P>(
+  ws: &mut S,
+  acc: &mut CueStreamAccumulator,
+  session_uid: &str,
+  progress_tx: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+  params: &CueDriveParams,
+  poller: &mut P,
+) -> CueDriveOutcome
+where
+  S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+    + Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+    + Unpin
+    + Send,
+  P: CueReplyPoller + Send + ?Sized,
+{
+  let started = Instant::now();
+  let total_deadline = started + params.total_timeout;
+  let mut idle_deadline = started + params.idle_timeout;
+  let mut settle_grace_deadline: Option<Instant> = None;
+  let mut last_emitted = String::new();
+  // 连续两次对账看到同一条、同样长度的回复才算稳定，避免把仍在生成中的半截内容当成终稿。
+  let mut last_poll_seen: Option<(String, usize)> = None;
+  let mut out = CueDriveOutcome::default();
+
+  let mut poll_tick = tokio::time::interval(params.poll_interval);
+  poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+  // interval 的第一次 tick 立即就绪；先吃掉它，第一次对账才会落在 poll_interval 之后。
+  let _ = poll_tick.tick().await;
+
+  loop {
+    let now = Instant::now();
+    if now >= total_deadline {
+      out.total_timed_out = true;
+      break;
+    }
+    if settle_grace_deadline.is_some_and(|grace| now >= grace) {
+      break;
+    }
+    let idle_wait = idle_deadline.saturating_duration_since(now);
+    let total_wait = total_deadline.saturating_duration_since(now);
+    let grace_cd = settle_grace_deadline;
+    let grace_wait = async move {
+      match grace_cd {
+        Some(grace) => {
+          tokio::time::sleep(grace.saturating_duration_since(Instant::now())).await
+        }
+        None => std::future::pending::<()>().await,
+      }
+    };
+
+    tokio::select! {
+      biased;
+      _ = tokio::time::sleep(idle_wait) => {
+        out.idle_timed_out = true;
+        break;
+      }
+      _ = tokio::time::sleep(total_wait) => {
+        out.total_timed_out = true;
+        break;
+      }
+      _ = grace_wait => {
+        break;
+      }
+      _ = poll_tick.tick() => {
+        out.poll_count += 1;
+        let polled = tokio::time::timeout(
+          params.poll_interval + Duration::from_secs(6),
+          poller.poll_reply(),
+        )
+        .await
+        .unwrap_or(None);
+        if let Some(found) = polled {
+          let len = found.content.trim().chars().count();
+          let key = (found.id.clone(), len);
+          let stable = last_poll_seen.as_ref() == Some(&key);
+          last_poll_seen = Some(key);
+          // 对账真的看到了本轮回复，才算「有活动」。
+          idle_deadline = Instant::now() + params.idle_timeout;
+          if acc.combined_text().trim().is_empty() {
+            if let Some(tx) = progress_tx {
+              let _ = tx.send(found.content.clone());
+            }
+            last_emitted = found.content.clone();
+          }
+          if stable {
+            eprintln!(
+              "[cue-ws] http reconcile picked reply id={} len={} polls={}",
+              found.id, len, out.poll_count
+            );
+            out.polled_reply = Some(found);
+            break;
+          }
+        } else if params.trace {
+          eprintln!("[cue-ws] http reconcile: no new reply yet (polls={})", out.poll_count);
+        }
+      }
+      frame = ws.next() => {
+        match frame {
+          Some(Ok(Message::Text(t))) => {
+            if params.trace {
+              eprintln!("[cue-trace] ws-in: {}", &t[..t.len().min(500)]);
+            }
+            if t == "2" {
+              // Engine.IO 心跳：必须回 "3"，但绝不能当成活动，否则 90 秒兼底永远不触发。
+              let _ = ws.send(Message::Text("3".into())).await;
+            } else if let Some(("message", payload)) = parse_socketio_event_payload(&t) {
+              let changed = acc.push_frame(&payload, session_uid);
+              // 心跳/控制帧永远不会走到这里；只有「属于本轮会话的事件」才能续命，
+              // 而内容真的变了（changed）或 HTTP 对账看到新内容时才算活动。
+              if is_session_liveness_frame(&payload, session_uid) {
+                idle_deadline = Instant::now() + params.idle_timeout;
+              }
+              if changed {
+                let cur = acc.combined_text();
+                if !cur.is_empty() && cur != last_emitted {
+                  last_emitted = cur.clone();
+                  if let Some(tx) = progress_tx {
+                    let _ = tx.send(cur);
+                  }
+                }
+              }
+              if acc.settled {
+                if settle_grace_deadline.is_none() {
+                  let empty = acc.combined_text().is_empty() && acc.attachments.is_empty();
+                  let grace = if empty {
+                    params.settle_grace_empty
+                  } else {
+                    params.settle_grace_with_text
+                  };
+                  settle_grace_deadline = Some(Instant::now() + grace);
+                }
+              } else {
+                settle_grace_deadline = None;
+              }
+            }
+            // 其余 Socket.IO 控制帧（"40"、"41"、ack、别的事件）既不是心跳也不是回复，忽略。
+          }
+          Some(Ok(Message::Ping(p))) => {
+            let _ = ws.send(Message::Pong(p)).await;
+          }
+          Some(Ok(Message::Pong(_))) => {}
+          Some(Ok(Message::Close(_))) | None => break,
+          Some(Ok(_)) => {}
+          Some(Err(e)) => {
+            if params.trace {
+              eprintln!("[cue-ws] ws read error: {e}");
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  out
+}
+
 fn scan_session_view_node(
   node: &Value,
   msgs: &mut BTreeMap<String, CueRemoteMessage>,
@@ -1714,7 +1903,11 @@ fn scan_session_view_node(
         .unwrap_or("");
       let is_pending = pending_parent || msg_status == "pending";
       let ev_type = map.get("type").and_then(|v| v.as_str()).unwrap_or("");
-      let ev_ts = map.get("timestamp").and_then(|v| v.as_u64()).unwrap_or(0);
+      let ev_ts = map
+        .get("timestamp")
+        .and_then(|v| v.as_u64())
+        .map(normalize_ts_ms)
+        .unwrap_or(0);
       if let Some(id) = map
         .get("id")
         .and_then(|v| v.as_str())
@@ -2425,5 +2618,301 @@ mod tests {
     assert!(!acc.push_frame(&delta, "s1"));
     assert_eq!(acc.combined_text(), "");
     assert!(!acc.user_msg_acked);
+  }
+
+  // ---- v0.6.4：HTTP 对账不能被 Socket.IO 心跳饿死 ----
+  use std::pin::Pin;
+  use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+  use std::sync::{Arc, Mutex};
+  use std::task::{Context, Poll};
+  use tokio_tungstenite::tungstenite::Error as WsError;
+
+  /// 无网络的假 WebSocket：帧从 channel 来，发出去的帧记在 `sent` 里。
+  struct MockCueSocket {
+    rx: tokio::sync::mpsc::UnboundedReceiver<Result<Message, WsError>>,
+    sent: Arc<Mutex<Vec<String>>>,
+  }
+
+  impl futures_util::Stream for MockCueSocket {
+    type Item = Result<Message, WsError>;
+
+    fn poll_next(
+      mut self: Pin<&mut Self>,
+      cx: &mut Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+      self.rx.poll_recv(cx)
+    }
+  }
+
+  impl Sink<Message> for MockCueSocket {
+    type Error = WsError;
+
+    fn poll_ready(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+      if let Message::Text(t) = &item {
+        self.sent.lock().unwrap().push(t.to_string());
+      }
+      Ok(())
+    }
+
+    fn poll_flush(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+      Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(
+      self: Pin<&mut Self>,
+      _cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+      Poll::Ready(Ok(()))
+    }
+  }
+
+  /// 计数桩：第几次对账才开始返回指定的回复。
+  struct CountingPoller {
+    calls: Arc<AtomicUsize>,
+    reply: Option<CueRemoteMessage>,
+    ready_from_call: usize,
+  }
+
+  impl CueReplyPoller for CountingPoller {
+    fn poll_reply(&mut self) -> CuePollFuture<'_> {
+      let n = self.calls.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+      let out = if n >= self.ready_from_call {
+        self.reply.clone()
+      } else {
+        None
+      };
+      Box::pin(async move { out })
+    }
+  }
+
+  fn spawn_mock_frames(
+    sent: Arc<Mutex<Vec<String>>>,
+    every: Duration,
+    frames: Vec<String>,
+    rounds: usize,
+  ) -> (MockCueSocket, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let handle = tokio::spawn(async move {
+      let mut ticker = tokio::time::interval(every);
+      ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+      for _ in 0..rounds {
+        ticker.tick().await;
+        for f in &frames {
+          if tx.send(Ok(Message::Text(f.clone().into()))).is_err() {
+            return;
+          }
+        }
+      }
+    });
+    (MockCueSocket { rx, sent }, handle)
+  }
+
+  fn sample_reply() -> CueRemoteMessage {
+    CueRemoteMessage {
+      id: "a_new".to_string(),
+      role: "assistant".to_string(),
+      content: "又碰面啦，晚上好呀，Angela 😊".to_string(),
+      created_at_ms: now_ms(),
+      attachments: Vec::new(),
+    }
+  }
+
+  #[tokio::test]
+  async fn http_reconcile_fires_while_heartbeat_frames_never_stop() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    // 复现 v0.6.3 真机：服务端每 20ms 就推一帧 "2" 心跳，ws.next() 永远马上返回。
+    let (mut ws, pump) = spawn_mock_frames(
+      sent.clone(),
+      Duration::from_millis(20),
+      vec!["2".to_string()],
+      250,
+    );
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut poller = CountingPoller {
+      calls: calls.clone(),
+      reply: None,
+      ready_from_call: usize::MAX,
+    };
+    let mut acc = CueStreamAccumulator {
+      send_started_ms: now_ms(),
+      ..CueStreamAccumulator::default()
+    };
+    let params = CueDriveParams {
+      poll_interval: Duration::from_millis(300),
+      idle_timeout: Duration::from_millis(1_600),
+      total_timeout: Duration::from_secs(10),
+      settle_grace_with_text: Duration::from_millis(50),
+      settle_grace_empty: Duration::from_millis(50),
+      trace: false,
+    };
+
+    let out = tokio::time::timeout(
+      Duration::from_secs(6),
+      drive_cue_reply_loop(&mut ws, &mut acc, "s1", None, &params, &mut poller),
+    )
+    .await
+    .expect("driver must not hang on heartbeat frames");
+    let _ = pump.abort();
+
+    // 心跳每秒 50 帧，但对账必须照常每 300ms 跑一次；1.6 秒内至少 4 次。
+    let polls = calls.load(AtomicOrdering::SeqCst);
+    assert!(polls >= 4, "HTTP 对账被心跳饿死，只跑了 {polls} 次");
+    // 而且心跳不能续命：没有真内容就应在 idle_timeout 兜底结束。
+    assert!(out.idle_timed_out, "心跳不能让 90 秒兜底失效");
+    assert!(out.polled_reply.is_none());
+    // 心跳依旧要回 "3"，否则服务端会断连。
+    assert!(
+      sent.lock().unwrap().iter().any(|t| t.as_str() == "3"),
+      "必须回应 Socket.IO 心跳"
+    );
+  }
+
+  #[tokio::test]
+  async fn session_status_frames_keep_a_long_turn_alive_and_still_poll() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    // 真正的 Cue 会话状态帧（本会话的 statusUpdate running）应算活动，不能 90 秒就认输。
+    let status = serde_json::json!([
+      "message",
+      {
+        "type": "event",
+        "sessionId": "s1",
+        "event": { "type": "statusUpdate", "agentStatus": "running" }
+      }
+    ]);
+    let (mut ws, pump) = spawn_mock_frames(
+      sent,
+      Duration::from_millis(100),
+      vec!["2".to_string(), format!("42{status}")],
+      100,
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut poller = CountingPoller {
+      calls: calls.clone(),
+      reply: None,
+      ready_from_call: usize::MAX,
+    };
+    let mut acc = CueStreamAccumulator::default();
+    let params = CueDriveParams {
+      poll_interval: Duration::from_millis(300),
+      idle_timeout: Duration::from_millis(500),
+      total_timeout: Duration::from_millis(1_200),
+      settle_grace_with_text: Duration::from_millis(50),
+      settle_grace_empty: Duration::from_millis(50),
+      trace: false,
+    };
+    let out = tokio::time::timeout(
+      Duration::from_secs(5),
+      drive_cue_reply_loop(&mut ws, &mut acc, "s1", None, &params, &mut poller),
+    )
+    .await
+    .expect("driver must end at total_timeout");
+    let _ = pump.abort();
+    assert!(out.total_timed_out, "长任务应由总上限收尾，而不是被空闲兜底误杀");
+    assert!(!out.idle_timed_out, "本会话的状态帧必须算活动");
+    assert!(calls.load(AtomicOrdering::SeqCst) >= 2, "长任务期间对账不能停");
+  }
+
+  #[tokio::test]
+  async fn http_reconcile_returns_reply_even_when_ws_only_sends_pings() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let (mut ws, pump) = spawn_mock_frames(
+      sent,
+      Duration::from_millis(20),
+      vec!["2".to_string()],
+      250,
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut poller = CountingPoller {
+      calls: calls.clone(),
+      reply: Some(sample_reply()),
+      ready_from_call: 2,
+    };
+    let mut acc = CueStreamAccumulator {
+      send_started_ms: now_ms(),
+      ..CueStreamAccumulator::default()
+    };
+    let params = CueDriveParams {
+      poll_interval: Duration::from_millis(120),
+      idle_timeout: Duration::from_secs(5),
+      total_timeout: Duration::from_secs(10),
+      settle_grace_with_text: Duration::from_millis(50),
+      settle_grace_empty: Duration::from_millis(50),
+      trace: false,
+    };
+    let started = Instant::now();
+    let out = tokio::time::timeout(
+      Duration::from_secs(5),
+      drive_cue_reply_loop(&mut ws, &mut acc, "s1", None, &params, &mut poller),
+    )
+    .await
+    .expect("driver must surface the HTTP reply");
+    let _ = pump.abort();
+    let found = out.polled_reply.expect("HTTP 对账应拿到本轮回复");
+    assert_eq!(found.content, "又碰面啦，晚上好呀，Angela 😊");
+    // 三次对账（第一、二次看到同一条同长度）就应定稿，按 120ms 间隔远快于 8 秒。
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(calls.load(AtomicOrdering::SeqCst), 3);
+  }
+
+  #[tokio::test]
+  async fn ws_stream_close_ends_the_drive_loop() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let (mut ws, pump) = spawn_mock_frames(sent, Duration::from_secs(5), vec![], 1);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut poller = CountingPoller {
+      calls,
+      reply: None,
+      ready_from_call: usize::MAX,
+    };
+    let mut acc = CueStreamAccumulator::default();
+    let out = tokio::time::timeout(
+      Duration::from_secs(3),
+      drive_cue_reply_loop(
+        &mut ws,
+        &mut acc,
+        "s1",
+        None,
+        &CueDriveParams::default(),
+        &mut poller,
+      ),
+    )
+    .await
+    .expect("closed socket must end the loop");
+    let _ = pump.abort();
+    assert!(!out.idle_timed_out && !out.total_timed_out);
+  }
+
+  #[test]
+  fn normalize_ts_ms_accepts_seconds_and_milliseconds() {
+    assert_eq!(normalize_ts_ms(1_700_000_000), 1_700_000_000_000);
+    assert_eq!(normalize_ts_ms(1_700_000_000_123), 1_700_000_000_123);
+    assert_eq!(normalize_ts_ms(0), 0);
+  }
+
+  #[test]
+  fn session_view_in_seconds_still_counts_as_new_reply() {
+    let sent_at_ms = 1_700_000_100_000u64;
+    let view = serde_json::json!({
+      "turns": [{ "events": [
+        { "id": "a_old", "type": "chat", "sender": "assistant", "timestamp": 1_700_000_000u64, "content": "上一轮" },
+        { "id": "a_new", "type": "chat", "sender": "assistant", "timestamp": 1_700_000_120u64, "content": "又碰面啦" }
+      ] }]
+    });
+    let (msgs, _) = parse_session_view_messages(&view);
+    let mut known = HashSet::new();
+    known.insert("a_old".to_string());
+    let picked = pick_new_assistant_reply(&known, sent_at_ms, &msgs).expect("应认出秒级时间戳的新回复");
+    assert_eq!(picked.id, "a_new");
   }
 }
