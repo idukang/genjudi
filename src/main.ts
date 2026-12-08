@@ -17,6 +17,10 @@ import {
   type WebAiPreset,
   type WebPresetRegion,
 } from "./web-presets";
+import {
+  MOBILE_GROUP_PICKER_HINT_TEMPLATE,
+  isMobileExecutableMember as isMobileExecutableFlags,
+} from "./group-mobile";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -3476,22 +3480,27 @@ function isMobilePlatform(platform: ManagerSnapshot["platform"] | undefined): bo
   return platform === "android" || platform === "ios";
 }
 
-/** 走原生协议通道的内置账号：手机端与桌面端都能自动执行。 */
-const PROTOCOL_PROVIDER_IDS = new Set<string>(["cue", "xiaodou", "dot", "hark", "muse"]);
-
-function isProtocolExecutableMember(state: ManagerSnapshot, key: AccountKey): boolean {
-  if (!PROTOCOL_PROVIDER_IDS.has(key.providerId)) return false;
-  if (key.providerId === "cue" || key.providerId === "xiaodou") return true;
+/** 走原生协议通道的内置账号：手机端与桌面端都能自动执行（规则见 group-mobile.ts）。 */
+function protocolMemberExecutableFlags(
+  state: ManagerSnapshot,
+  key: AccountKey
+): { providerId: string; lightweightChat: boolean; enableProtocolTransport: boolean } {
   const acc = findAccountRecord(state, key);
-  if (!acc) return false;
-  return Boolean(acc.lightweightChat) || (state.settings.enableProtocolTransport ?? true);
+  return {
+    providerId: key.providerId,
+    lightweightChat: Boolean(acc?.lightweightChat),
+    enableProtocolTransport: state.settings.enableProtocolTransport ?? true,
+  };
 }
 
 /** 手机端能否自动执行该成员的回合：API 成员或协议账号。网页账号仅桌面可用。 */
 function isMobileExecutableMember(state: ManagerSnapshot, key: AccountKey): boolean {
   const meta = resolveMemberMeta(state, key);
-  if (meta.isExternal) return meta.ext?.kind === "openai_api";
-  return isProtocolExecutableMember(state, key);
+  return isMobileExecutableFlags({
+    ...protocolMemberExecutableFlags(state, key),
+    isExternal: Boolean(meta.isExternal),
+    externalKind: (meta.ext?.kind as "openai_api" | "local_cli" | undefined) ?? null,
+  });
 }
 
 function mobileExecutableGroupMembers(state: ManagerSnapshot, group: GroupChatRecord): AccountKey[] {
@@ -4755,10 +4764,7 @@ function formatGroupPickerHint(
     return t("已自动过滤 {0} 个未登录或登录失效网页账号（已选 {1}/30）。", ineligibleCount, selectedCount);
   }
   if (mobile) {
-    return t(
-      "手机端群聊只支持协议账号（Cue / 小豆 / Dot / Hark / Muse）与 API 成员；网页账号仅桌面端群聊（已选 {0}/30）。",
-      selectedCount
-    );
+    return t(MOBILE_GROUP_PICKER_HINT_TEMPLATE, selectedCount);
   }
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
