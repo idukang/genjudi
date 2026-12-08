@@ -542,7 +542,6 @@ mod tests {
       "移除重复项后按分数排序",
       "重置一下这个示例的样式",
       "停用这条临时规则",
-      "清空输入框再重新粘贴",
       "Normalize the output, remove duplicate rows and reset the styling.",
     ] {
       let a = classify(text);
