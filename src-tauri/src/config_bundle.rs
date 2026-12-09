@@ -123,9 +123,15 @@ pub fn build_bundle(store: &AccountsStoreFile, include_api_keys: bool) -> Result
 
   let payload_json =
     serde_json::to_string(&payload).map_err(|e| format!("序列化备份内容失败: {e}"))?;
-  let checksum = sha256_hex(payload_json.as_bytes());
   let payload_value: Value =
     serde_json::from_str(&payload_json).map_err(|e| format!("构造备份结构失败: {e}"))?;
+  // 校验和必须对「验证端同一个规范形式」取：parse_and_verify 会把 payload 反序列化成 Value
+  // 再重新序列化（对象键按字典序），而结构体序列化用的是字段声明顺序。
+  // v0.6.4 及以前直接对字段顺序的字符串取哈希，导致自己导出的备份自己校验不过（单测
+  // bundle_roundtrip_restores_config_without_messages 一直红）。这里统一按 Value 规范形式取。
+  let canonical_payload = serde_json::to_string(&payload_value)
+    .map_err(|e| format!("构造备份结构失败: {e}"))?;
+  let checksum = sha256_hex(canonical_payload.as_bytes());
   let bundle = serde_json::json!({
     "schema": BUNDLE_SCHEMA,
     "checksum": checksum,
@@ -335,6 +341,8 @@ mod tests {
       last_committed: None,
       pending_cleanup: Vec::new(),
       group_chats: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      proxy_pools: Vec::new(),
       external_agents: vec![ExternalAgentRecord {
         id: uuid::Uuid::new_v4().hyphenated().to_string(),
         kind: ExternalAgentKind::OpenaiApi,

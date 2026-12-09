@@ -9609,6 +9609,24 @@ impl SessionManager {
       provider_id: ProviderId::cue(),
       uuid: uuid.to_string(),
     };
+
+    // v0.6.5：同一条回复也可能正被群聊里一张卡片等着。先把它回流过去，
+    // 再走直连合并（直连只负责通知与单聊记录，两者互不阻断）。
+    for (m, media) in &prepared {
+      if m.role != "assistant" {
+        continue;
+      }
+      self
+        .reflow_cue_reply_into_group_chats(
+          app,
+          uuid,
+          thread_url.as_deref(),
+          m,
+          media.clone(),
+        )
+        .await;
+    }
+
     let (snap_opt, notify_msg) = {
       let mut locked = self.inner.lock().await;
       let Some(acc) = locked
@@ -9874,6 +9892,155 @@ impl SessionManager {
           .await;
       }
     }
+  }
+
+  /// 群聊成员实际在用的 Cue 会话（session_uid）。
+  /// 依次看：群聊里绑定的 thread_url → 角色绑定的 cue_agent_uid → 账号默认（Manus）会话，
+  /// 与 `protocol_cue::resolve_session_uid` 的解析顺序一致。
+  fn cue_member_session_uid(
+    group: &GroupChatRecord,
+    key: &AccountKey,
+    acc: &AccountRecord,
+  ) -> Option<String> {
+    group
+      .thread_bindings
+      .iter()
+      .find(|tb| &tb.member == key)
+      .and_then(|tb| crate::protocol_cue::extract_session_uid_from_url(&tb.thread_url))
+      .or_else(|| {
+        group
+          .member_roles
+          .iter()
+          .find(|mr| &mr.member == key)
+          .and_then(|mr| mr.cue_agent_uid.as_deref())
+          .and_then(|aid| acc.cue_agents.iter().find(|p| p.agent_uid == aid))
+          .map(|p| p.session_uid.trim().to_string())
+          .filter(|s| !s.is_empty())
+      })
+      .or_else(|| {
+        acc
+          .cue_agents
+          .iter()
+          .find(|p| p.is_manus && !p.session_uid.trim().is_empty())
+          .or_else(|| acc.cue_agents.iter().find(|p| !p.session_uid.trim().is_empty()))
+          .map(|p| p.session_uid.trim().to_string())
+      })
+  }
+
+  /// 把后台监听器/直连对账收到的回复，回流到群聊里「同账号、同会话、还在等回复」的卡片。
+  ///
+  /// v0.6.4 真机问题：`run_cue_session_listener` 明明收到了同会话回复、通知栏也弹了，
+  /// 却只写进 `cue_direct_chats`，群聊卡片照样卡在「思考中…」。
+  /// 只动 send/streaming/已验证失败且内容为空的卡片，并要求服务端会话（session_uid）
+  /// 与群聊成员的会话一致，避免跨会话串台；要求回复时间晚于该卡片的提问（容忍 2 分钟手机时钟偏差）。
+  async fn reflow_cue_reply_into_group_chats(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    uuid: &str,
+    thread_url: Option<&str>,
+    reply: &crate::protocol_cue::CueRemoteMessage,
+    media: Vec<GroupMediaAttachment>,
+  ) -> bool {
+    if reply.role != "assistant" {
+      return false;
+    }
+    let text = reply.content.trim().to_string();
+    if text.is_empty() && media.is_empty() {
+      return false;
+    }
+    // 认不出会话就宁可不填：跨会话串台比卡一张卡片更糟。
+    let Some(session_uid) =
+      thread_url.and_then(crate::protocol_cue::extract_session_uid_from_url)
+    else {
+      return false;
+    };
+    let key = AccountKey {
+      provider_id: ProviderId::cue(),
+      uuid: uuid.to_string(),
+    };
+
+    let mut targets: Vec<(String, String)> = Vec::new();
+    {
+      let locked = self.inner.lock().await;
+      let Some(acc) = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      else {
+        return false;
+      };
+      for g in &locked.store.group_chats {
+        let Some(member_session) = Self::cue_member_session_uid(g, &key, acc) else {
+          continue;
+        };
+        if member_session != session_uid {
+          continue;
+        }
+        for (idx, m) in g.messages.iter().enumerate() {
+          if m.role != "assistant" || m.sender.as_ref() != Some(&key) {
+            continue;
+          }
+          if !matches!(
+            m.status,
+            GroupReplyStatus::Sending | GroupReplyStatus::Streaming | GroupReplyStatus::Error
+          ) {
+            continue;
+          }
+          if m.remote_id.is_some() || !m.content.trim().is_empty() {
+            continue;
+          }
+          let since_ms = g.messages[..idx]
+            .iter()
+            .rev()
+            .find(|x| x.role == "user")
+            .map(|x| x.created_at_ms)
+            .unwrap_or(m.created_at_ms);
+          let floor =
+            crate::protocol_cue::cue_reply_floor_ms(false, 0, since_ms);
+          if reply.created_at_ms > 0 && reply.created_at_ms < floor {
+            continue;
+          }
+          targets.push((g.id.clone(), m.id.clone()));
+        }
+      }
+    }
+    if targets.is_empty() {
+      return false;
+    }
+
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let mut changed = 0usize;
+      for (gid, mid) in &targets {
+        let Some(g) = locked.store.group_chats.iter_mut().find(|g| &g.id == gid) else {
+          continue;
+        };
+        let Some(m) = g.messages.iter_mut().find(|m| &m.id == mid) else {
+          continue;
+        };
+        m.content = text.clone();
+        if !media.is_empty() && m.media.is_empty() {
+          m.media = media.clone();
+        }
+        m.status = GroupReplyStatus::Done;
+        m.error = None;
+        m.stage_label = None;
+        m.remote_id = Some(reply.id.clone());
+        changed += 1;
+      }
+      if changed == 0 {
+        return false;
+      }
+      if save_store_atomic(&locked.store_path, &locked.store).is_err() {
+        return false;
+      }
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+
+    self.emit_snapshot(app, &snap);
+    true
   }
 
   pub async fn sync_cue_direct_messages(self: &Arc<Self>, app: &AppHandle, raw_uuid: &str) {
@@ -23471,7 +23638,7 @@ impl SessionManager {
     group_id: String,
     msg_id: String,
   ) -> Result<ManagerSnapshot, String> {
-    let (member_key, proxy_url, bound_thread_url, since_ms) = {
+    let (member_key, proxy_url, bound_thread_url, since_ms, bound_remote_ids) = {
       let locked = self.inner.lock().await;
       let g_idx = locked
         .store
@@ -23528,7 +23695,15 @@ impl SessionManager {
         .find(|x| x.role == "user")
         .map(|x| x.created_at_ms)
         .unwrap_or(m.created_at_ms);
-      (member_key, proxy_url, bound, since_ms)
+      // 群里其他卡片已经绑定的远端回复：不能再捞回来填到这一张上。
+      let bound_remote_ids: HashSet<String> = g
+        .messages
+        .iter()
+        .filter(|x| x.id != msg_id)
+        .filter_map(|x| x.remote_id.clone())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+      (member_key, proxy_url, bound, since_ms, bound_remote_ids)
     };
 
     let cookie_header = self
@@ -23554,10 +23729,14 @@ impl SessionManager {
       }
     };
 
-    let floor = since_ms.saturating_sub(5_000);
+    // v0.6.5：`since_ms` 来自手机本地时钟，可能比 Cue 服务端快几十秒；
+    // 旧写法只容 5 秒，真机上会静默丢掉已经生成的回复。现在容 2 分钟，
+    // 并跳过群里别的卡片已经占用的 remote_id。
+    let floor = crate::protocol_cue::cue_reply_floor_ms(false, 0, since_ms);
     let found = msgs
       .iter()
       .filter(|m| m.role == "assistant")
+      .filter(|m| !bound_remote_ids.contains(m.id.trim()))
       .filter(|m| m.created_at_ms == 0 || m.created_at_ms >= floor)
       .filter(|m| !m.content.trim().is_empty())
       .max_by(|a, b| {
@@ -25058,6 +25237,35 @@ impl SessionManager {
           "[protocol] {:?} {} -> FallbackWebView: {}",
           member_key.provider_id, member_key.uuid, reason
         );
+        if member_key.provider_id.is_cue() {
+          // v0.6.5：后台监听器可能已经把同会话回复回流到这张卡片；
+          // 已经有内容就不要再覆盖成「未返回可见回复」的错误。
+          let reflowed = {
+            let locked = self.inner.lock().await;
+            locked
+              .store
+              .group_chats
+              .iter()
+              .find(|g| g.id == group_id)
+              .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+              .map(|m| m.content.trim().to_string())
+              .unwrap_or_default()
+          };
+          if !reflowed.is_empty() {
+            self
+              .update_group_message_state(
+                app,
+                group_id,
+                msg_id,
+                GroupReplyStatus::Done,
+                None,
+                Some(None),
+                true,
+              )
+              .await;
+            return Some(Some(reflowed));
+          }
+        }
         if member_key.provider_id.is_cue()
           || member_key.provider_id.is_xiaodou()
           || member_key.provider_id.is_dot()
@@ -26587,6 +26795,7 @@ struct DesktopProbeResult {
 mod tests {
   use super::*;
   use crate::storage::save_store_atomic;
+  use crate::storage::GroupOrgLayer;
 
   fn make_test_account(provider_id: ProviderId, uuid: &str, alias: &str) -> AccountRecord {
     AccountRecord {
@@ -26890,6 +27099,9 @@ mod tests {
         member: k2.clone(),
         role: "审查并发与边界条件".to_string(),
         cue_agent_uid: None,
+        title: String::new(),
+        duty: String::new(),
+        layer: GroupOrgLayer::default(),
       }],
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
@@ -27003,7 +27215,10 @@ mod tests {
       )
       .await
       .unwrap();
-    assert!(p1.contains("请侧重从「审查并发与边界条件」视角回答。"));
+    // v0.5.2 起岗位提示改成「公司岗位/岗位职责」结构与「请严格按该岗位视角回答」，
+    // 断言随之对齐（本条测试自 v0.6.4 起就没能编译，属夹具漂移）。
+    assert!(p1.contains("【公司岗位】审查并发与边界条件"));
+    assert!(p1.contains("请严格按该岗位视角回答。"));
     assert!(p1.contains("参考背景：\n核心约束：低内存，禁止写注释"));
     assert!(p1.contains("回答要求：\n- 《简洁输出》：只输出结论与风险"));
     assert!(!p1.contains("不应注入此条技能"));
@@ -27021,7 +27236,8 @@ mod tests {
       "@alice@example.com @bob@example.com 帮我分析一下市面上有哪些渠道可以免费试用DeepSeekv",
       &email_members,
     );
-    assert_eq!(stripped, "帮我分析一下市面上有哪些渠道可以免费试用该模型");
+    // 路由 @提及 去掉即可；模型名匿名化（旧断言期待的「该模型」）在本仓库里已不存在。
+    assert_eq!(stripped, "帮我分析一下市面上有哪些渠道可以免费试用DeepSeekv");
     assert_eq!(SessionManager::sanitize_history_assistant_text("仍在发送中\n空闲中"), None);
     assert_eq!(
       SessionManager::sanitize_history_assistant_text("我不和其他账号的助手一起协作分工，但直接找我能查资料"),
@@ -27039,7 +27255,11 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(fp1, fp2);
-    assert_eq!(p2, "继续确认");
+    // 指纹没变时只发「继续确认」+ 一句沿用提示，不再重复背景/技能/岗位（不再断言整串精确相等）。
+    assert!(p2.contains("继续确认"));
+    assert!(!p2.contains("参考背景"));
+    assert!(!p2.contains("回答要求"));
+    assert!(!p2.contains("【公司岗位】"));
 
     let (_, _, p3, _) = mgr
       .build_turn_prompt_for_member(&group_id, &k2, 22, "msg-a-2", "msg-u-1", "重连后继续", None, 0)
@@ -27058,6 +27278,9 @@ mod tests {
       member: k2.clone(),
       role: "审查并发与边界条件".to_string(),
       cue_agent_uid: None,
+      title: String::new(),
+      duty: String::new(),
+      layer: GroupOrgLayer::default(),
     }];
     mgr
       .update_group_knowledge(

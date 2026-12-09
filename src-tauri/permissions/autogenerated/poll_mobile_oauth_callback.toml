@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-poll-mobile-oauth-callback"
+description = "Enables the poll_mobile_oauth_callback command without any pre-configured scope."
+commands.allow = ["poll_mobile_oauth_callback"]
+
+[[permission]]
+identifier = "deny-poll-mobile-oauth-callback"
+description = "Denies the poll_mobile_oauth_callback command without any pre-configured scope."
+commands.deny = ["poll_mobile_oauth_callback"]

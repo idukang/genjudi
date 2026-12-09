@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-add-web-preset-provider"
+description = "Enables the add_web_preset_provider command without any pre-configured scope."
+commands.allow = ["add_web_preset_provider"]
+
+[[permission]]
+identifier = "deny-add-web-preset-provider"
+description = "Denies the add_web_preset_provider command without any pre-configured scope."
+commands.deny = ["add_web_preset_provider"]

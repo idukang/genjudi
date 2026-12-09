@@ -57,6 +57,37 @@ pub(crate) fn normalize_ts_ms(ts: u64) -> u64 {
   }
 }
 
+/// 手机本地时钟与 Cue 服务端时钟可能相差几十秒（v0.6.4 真机实测：手机快 30 秒）。
+/// 发送前快照成功时以服务端时间戳为下界，和手机快慢无关；
+/// 快照失败只能用本地发送时间兜底时，容忍 2 分钟偏差，绝不因几秒偏差丢掉新回复。
+pub(crate) const CUE_CLOCK_SKEW_TOLERANCE_MS: u64 = 120_000;
+/// 2001-09-09 的 epoch 毫秒；比这小的数值不可能来自真实发送，单测里的小时间戳按旧的 5 秒处理。
+const CUE_EPOCH_MS_FLOOR: u64 = 1_000_000_000_000;
+const CUE_SMALL_CLOCK_TOLERANCE_MS: u64 = 5_000;
+
+fn cue_clock_tolerance_ms(sent_at_ms: u64) -> u64 {
+  if sent_at_ms >= CUE_EPOCH_MS_FLOOR {
+    CUE_CLOCK_SKEW_TOLERANCE_MS
+  } else {
+    CUE_SMALL_CLOCK_TOLERANCE_MS
+  }
+}
+
+/// 本轮「新回复」的时间下界（毫秒）。
+///
+/// 快照成功时用服务端自己返回的历史最大时间戳，完全不依赖手机时钟；
+/// 快照失败才退回本地发送时间，并放宽到 2 分钟时钟偏差。
+pub(crate) fn cue_reply_floor_ms(snapshot_ok: bool, pre_send_max_ts: u64, sent_at_ms: u64) -> u64 {
+  if snapshot_ok && pre_send_max_ts > 0 {
+    // 留 1 秒容差，避免服务端同秒/同毫秒排序把刚发出的这一轮也算成旧消息。
+    pre_send_max_ts.saturating_sub(1_000)
+  } else if sent_at_ms > 0 {
+    sent_at_ms.saturating_sub(cue_clock_tolerance_ms(sent_at_ms))
+  } else {
+    0
+  }
+}
+
 fn decode_cookie_value(raw: &str) -> String {
   let bytes = raw.as_bytes();
   let mut out = Vec::with_capacity(bytes.len());
@@ -889,6 +920,10 @@ pub(crate) struct CueStreamAccumulator {
   /// 避免把上一轮的旧回复当成这一轮的答案，也避免因为等不到自己的回声而永久空转。
   known_ids: HashSet<String>,
   send_started_ms: u64,
+  /// 发送前的会话快照是否取到了（true 时下界用服务端时间戳，不再依赖手机时钟）。
+  snapshot_ok: bool,
+  /// 发送前快照里最新一条消息的时间戳（服务端时钟，秒/毫秒已归一）。
+  pre_send_max_ts: u64,
   user_msg_acked: bool,
   user_msg_ack_ts: Option<u64>,
   last_event_id: Option<String>,
@@ -905,16 +940,25 @@ impl CueStreamAccumulator {
     !id.is_empty() && self.known_ids.contains(id)
   }
 
-  /// 一条新出现的消息：不在发送前快照里，且时间不早于本次发送（容许 5 秒时钟偏差）。
+  /// 本轮新消息的时间下界：快照成功看服务端时间，快照失败退回手机发送时间（宽限 2 分钟）。
+  fn fresh_floor_ms(&self) -> u64 {
+    cue_reply_floor_ms(self.snapshot_ok, self.pre_send_max_ts, self.send_started_ms)
+  }
+
+  /// 是不是发送之前就已经存在的旧事件（服务端帧可能重放、也可能晚到）。
+  fn is_stale_before_send(&self, ev_ts: Option<u64>) -> bool {
+    let floor = self.fresh_floor_ms();
+    floor > 0 && ev_ts.is_some_and(|ts| ts < floor)
+  }
+
+  /// 一条新出现的消息：不在发送前快照里，且时间不早于本轮下界。
   fn is_fresh_after_send(&self, id: &str, ev_ts: Option<u64>) -> bool {
     if self.is_known(id) {
       return false;
     }
     match ev_ts {
-      Some(ts) if self.send_started_ms > 0 => {
-        ts.saturating_add(5_000) >= self.send_started_ms
-      }
-      _ => true,
+      Some(ts) => ts >= self.fresh_floor_ms(),
+      None => true,
     }
   }
 
@@ -937,8 +981,7 @@ impl CueStreamAccumulator {
       .and_then(|v| v.as_u64())
       .map(normalize_ts_ms);
     let awaiting_ack = self.expected_user_msg_id.is_some() && !self.user_msg_acked;
-    let stale_before_send = self.send_started_ms > 0
-      && ev_ts.is_some_and(|ts| ts < self.send_started_ms.saturating_sub(2_000));
+    let stale_before_send = self.is_stale_before_send(ev_ts);
     match ev_type {
       "chatDelta" => {
         if stale_before_send {
@@ -1472,9 +1515,17 @@ pub async fn send_and_stream_reply_with_meta(
     };
   // 发送前先快照会话里已有的消息 ID：用来区分「本轮新回复」与「上一轮旧回复」，
   // 也是 WebSocket 帧丢失时 HTTP 兼底的基准。快照失败不阻断发送。
+  // v0.6.5：快照里同时取服务端自己给的最新时间戳，作为本轮新回复的下界——
+  // 手机时钟比服务端快几十秒时，不再把真回复当成旧消息丢干净。
   let mut known_ids: HashSet<String> = HashSet::new();
+  let mut snapshot_ok = false;
+  let mut pre_send_max_ts: u64 = 0;
   match get_session_view(&client, cookie_header, token.as_deref(), &session_uid).await {
-    Ok((msgs, _)) => known_ids.extend(msgs.into_iter().map(|m| m.id)),
+    Ok((msgs, _)) => {
+      pre_send_max_ts = msgs.iter().map(|m| m.created_at_ms).max().unwrap_or(0);
+      known_ids.extend(msgs.into_iter().map(|m| m.id));
+      snapshot_ok = true;
+    }
     Err(SessionViewError::NeedsAuth(m)) => return ProtocolOutcome::NeedsAuth(m),
     Err(SessionViewError::Other(e)) => {
       eprintln!("[cue-ws] pre-send snapshot failed: {e}");
@@ -1531,9 +1582,18 @@ pub async fn send_and_stream_reply_with_meta(
   let mut acc = CueStreamAccumulator {
     expected_user_msg_id: Some(msg_id.clone()),
     send_started_ms: sent_at_ms,
+    snapshot_ok,
+    pre_send_max_ts,
     ..CueStreamAccumulator::default()
   };
   acc.known_ids = known_ids.clone();
+  let reply_floor_ms = acc.fresh_floor_ms();
+  if trace {
+    eprintln!(
+      "[cue-trace] reply floor={} snapshot_ok={} pre_send_max_ts={} sent_at_ms={}",
+      reply_floor_ms, snapshot_ok, pre_send_max_ts, sent_at_ms
+    );
+  }
   // 手机上的 WebSocket 帧会丢，服务端也可能不按预期回声；每 4 秒用 HTTP 对账一次。
   // v0.6.3 的真机问题：Socket.IO 几乎不停地在推帧（"2" 心跳、别的会话的帧），
   // 旧写法只在「等帧超时」时才去对账，于是对账被心跳永久饿死，卡片一直停在「思考中」。
@@ -1545,7 +1605,7 @@ pub async fn send_and_stream_reply_with_meta(
   let mut poller = HttpCueReplyPoller {
     client: &client,
     known_ids: &known_ids,
-    sent_at_ms,
+    floor_ms: reply_floor_ms,
     session_uid: &session_uid,
     cookie_header,
     token: token.as_deref(),
@@ -1578,7 +1638,7 @@ pub async fn send_and_stream_reply_with_meta(
     polled_reply = poll_new_reply(
       &client,
       &known_ids,
-      sent_at_ms,
+      reply_floor_ms,
       &session_uid,
       cookie_header,
       token.as_deref(),
@@ -1646,7 +1706,8 @@ trait CueReplyPoller {
 struct HttpCueReplyPoller<'a> {
   client: &'a reqwest::Client,
   known_ids: &'a HashSet<String>,
-  sent_at_ms: u64,
+  /// 本轮新回复的时间下界（快照成功时是服务端时钟，否则是放宽后的手机时钟）。
+  floor_ms: u64,
   session_uid: &'a str,
   cookie_header: &'a str,
   token: Option<&'a str>,
@@ -1656,12 +1717,12 @@ impl CueReplyPoller for HttpCueReplyPoller<'_> {
   fn poll_reply(&mut self) -> CuePollFuture<'_> {
     let client = self.client;
     let known_ids = self.known_ids;
-    let since_ms = self.sent_at_ms;
+    let floor_ms = self.floor_ms;
     let session_uid = self.session_uid;
     let cookie_header = self.cookie_header;
     let token = self.token;
     Box::pin(async move {
-      poll_new_reply(client, known_ids, since_ms, session_uid, cookie_header, token).await
+      poll_new_reply(client, known_ids, floor_ms, session_uid, cookie_header, token).await
     })
   }
 }
@@ -2084,17 +2145,28 @@ async fn get_session_view(
 ///
 /// `known_ids` 是发送前会话中已存在的消息 ID；`since_ms` 是本次发送的时间。
 /// 只要服务端把回复写进了会话（哪怕 WebSocket 没推过来），这里就能捞到。
+/// v0.6.5：`since_ms` 是手机本地时钟，宽容 2 分钟偏差（手机快 30 秒也能认出新回复）。
+/// 发送路径统一走 `pick_new_assistant_reply_after`（下界可能来自服务端快照），这条保留给单测与旧调用点。
+#[allow(dead_code)]
 pub fn pick_new_assistant_reply(
   known_ids: &HashSet<String>,
   since_ms: u64,
   msgs: &[CueRemoteMessage],
 ) -> Option<CueRemoteMessage> {
-  let floor = since_ms.saturating_sub(5_000);
+  pick_new_assistant_reply_after(known_ids, cue_reply_floor_ms(false, 0, since_ms), msgs)
+}
+
+/// 同上，但下界由调用方给：快照成功时传服务端时间戳（`cue_reply_floor_ms(true, ..)`）。
+pub fn pick_new_assistant_reply_after(
+  known_ids: &HashSet<String>,
+  floor_ms: u64,
+  msgs: &[CueRemoteMessage],
+) -> Option<CueRemoteMessage> {
   msgs
     .iter()
     .filter(|m| m.role == "assistant")
     .filter(|m| !known_ids.contains(m.id.trim()))
-    .filter(|m| m.created_at_ms == 0 || m.created_at_ms >= floor)
+    .filter(|m| m.created_at_ms == 0 || m.created_at_ms >= floor_ms)
     .filter(|m| !m.content.trim().is_empty() || !m.attachments.is_empty())
     .max_by(|a, b| {
       a.created_at_ms
@@ -2108,13 +2180,13 @@ pub fn pick_new_assistant_reply(
 async fn poll_new_reply(
   client: &reqwest::Client,
   known_ids: &HashSet<String>,
-  since_ms: u64,
+  floor_ms: u64,
   session_uid: &str,
   cookie_header: &str,
   token: Option<&str>,
 ) -> Option<CueRemoteMessage> {
   match get_session_view(client, cookie_header, token, session_uid).await {
-    Ok((msgs, _)) => pick_new_assistant_reply(known_ids, since_ms, &msgs),
+    Ok((msgs, _)) => pick_new_assistant_reply_after(known_ids, floor_ms, &msgs),
     Err(_) => None,
   }
 }
@@ -2345,6 +2417,9 @@ mod tests {
 
   #[test]
   fn ignores_waiting_snapshot_and_stale_status_updates() {
+    // 时间戳用真实 epoch 毫秒：v0.6.4 起 `normalize_ts_ms` 会把<1e11 的数值当秒放大，
+    // 旧夹具里的 1500/2000 会被放大成 1.5e6/2e6，断言随之失真。
+    let base = 1_765_000_000_000u64;
     let mut acc = CueStreamAccumulator {
       expected_user_msg_id: Some("u1".to_string()),
       ..CueStreamAccumulator::default()
@@ -2352,16 +2427,16 @@ mod tests {
     let ack = serde_json::json!({
       "type": "event",
       "sessionId": "s1",
-      "event": { "type": "chat", "id": "u1", "sender": "user", "timestamp": 2000, "content": "hi" }
+      "event": { "type": "chat", "id": "u1", "sender": "user", "timestamp": base, "content": "hi" }
     });
     assert!(!acc.push_frame(&ack, "s1"));
     assert!(acc.user_msg_acked);
-    assert_eq!(acc.user_msg_ack_ts, Some(2000));
+    assert_eq!(acc.user_msg_ack_ts, Some(base));
 
     let stale_stop = serde_json::json!({
       "type": "event",
       "sessionId": "s1",
-      "event": { "type": "statusUpdate", "id": "st0", "agentStatus": "stopped", "timestamp": 1500 }
+      "event": { "type": "statusUpdate", "id": "st0", "agentStatus": "stopped", "timestamp": base - 500 }
     });
     assert!(!acc.push_frame(&stale_stop, "s1"));
     assert!(!acc.settled);
@@ -2369,7 +2444,7 @@ mod tests {
     let snapshot_stop = serde_json::json!({
       "type": "event",
       "sessionId": "s1",
-      "event": { "type": "statusUpdate", "id": "st1", "agentStatus": "stopped", "fromSnapshot": true, "timestamp": 2100 }
+      "event": { "type": "statusUpdate", "id": "st1", "agentStatus": "stopped", "fromSnapshot": true, "timestamp": base + 100 }
     });
     assert!(!acc.push_frame(&snapshot_stop, "s1"));
     assert!(!acc.settled);
@@ -2377,7 +2452,7 @@ mod tests {
     let waiting = serde_json::json!({
       "type": "event",
       "sessionId": "s1",
-      "event": { "type": "statusUpdate", "id": "st2", "agentStatus": "waiting", "timestamp": 2200 }
+      "event": { "type": "statusUpdate", "id": "st2", "agentStatus": "waiting", "timestamp": base + 200 }
     });
     assert!(!acc.push_frame(&waiting, "s1"));
     assert!(!acc.settled);
@@ -2388,7 +2463,7 @@ mod tests {
       "event": {
         "type": "eventsNotifyEventsAfter",
         "events": [
-          { "type": "chat", "id": "a1", "sender": "assistant", "timestamp": 2300, "content": "详细结果已送达" }
+          { "type": "chat", "id": "a1", "sender": "assistant", "timestamp": base + 300, "content": "详细结果已送达" }
         ]
       }
     });
@@ -2398,7 +2473,7 @@ mod tests {
     let real_stop = serde_json::json!({
       "type": "event",
       "sessionId": "s1",
-      "event": { "type": "statusUpdate", "id": "st3", "agentStatus": "stopped", "timestamp": 2400 }
+      "event": { "type": "statusUpdate", "id": "st3", "agentStatus": "stopped", "timestamp": base + 400 }
     });
     assert!(acc.push_frame(&real_stop, "s1"));
     assert!(acc.settled);
@@ -2465,9 +2540,11 @@ mod tests {
 
   #[test]
   fn ignores_replayed_history_before_user_msg_ack() {
+    // 真实 epoch 毫秒；历史帧放在 2 分钟宽限之外，才代表「更早的历史重放」。
+    let base = 1_765_000_000_000u64;
     let mut acc = CueStreamAccumulator {
       expected_user_msg_id: Some("u_new".to_string()),
-      send_started_ms: 50_000,
+      send_started_ms: base,
       ..CueStreamAccumulator::default()
     };
 
@@ -2478,9 +2555,9 @@ mod tests {
       "event": {
         "type": "eventsNotifyEventsAfter",
         "events": [
-          { "type": "chat", "id": "old_a1", "sender": "assistant", "timestamp": 10_000, "content": "历史回复 A" },
-          { "type": "chat", "id": "old_a2", "sender": "assistant", "timestamp": 20_000, "content": "历史回复 B" },
-          { "type": "statusUpdate", "id": "old_st", "agentStatus": "stopped", "timestamp": 20_001 }
+          { "type": "chat", "id": "old_a1", "sender": "assistant", "timestamp": base - 190_000, "content": "历史回复 A" },
+          { "type": "chat", "id": "old_a2", "sender": "assistant", "timestamp": base - 180_000, "content": "历史回复 B" },
+          { "type": "statusUpdate", "id": "old_st", "agentStatus": "stopped", "timestamp": base - 179_000 }
         ]
       }
     });
@@ -2493,7 +2570,7 @@ mod tests {
     let ack = serde_json::json!({
       "type": "event",
       "sessionId": "s1",
-      "event": { "type": "chat", "id": "u_new", "sender": "user", "timestamp": 50_100, "content": "你好" }
+      "event": { "type": "chat", "id": "u_new", "sender": "user", "timestamp": base + 100, "content": "你好" }
     });
     assert!(!acc.push_frame(&ack, "s1"));
     assert!(acc.user_msg_acked);
@@ -2507,7 +2584,7 @@ mod tests {
         "id": "d_new",
         "targetEventId": "a_new",
         "sender": "assistant",
-        "timestamp": 50_200,
+        "timestamp": base + 9_000,
         "delta": { "content": "新角色当前回复" }
       }
     });
@@ -2914,5 +2991,106 @@ mod tests {
     known.insert("a_old".to_string());
     let picked = pick_new_assistant_reply(&known, sent_at_ms, &msgs).expect("应认出秒级时间戳的新回复");
     assert_eq!(picked.id, "a_new");
+  }
+
+  // ---- v0.6.5：手机时钟比 Cue 服务端快时，不再双向丢消息 ----
+
+  /// 真机场景：手机时钟快 30 秒。服务端回复的时间戳比「本地发送时间」早 27 秒，
+  /// 旧逻辑（2s/5s 容忍）会把它当旧消息丢光；现在 WS 与 HTTP 对账都要能接住。
+  #[test]
+  fn phone_clock_30s_ahead_keeps_reply_over_ws_and_http() {
+    let server_send_ts = 1_765_000_000_000u64;
+    let phone_send_ts = server_send_ts + 30_000;
+    let reply_ts = server_send_ts + 11_000;
+
+    // 1) HTTP 对账：快照里上一轮回复仍在，本轮回复时间早于手机发送时间
+    let msgs = vec![
+      remote_msg("a_prev", "assistant", server_send_ts - 120_000, "上一轮回复"),
+      remote_msg("u_prev", "user", server_send_ts - 60_000, "上一轮提问"),
+      remote_msg("a_now", "assistant", reply_ts, "收到，测试消息看到了 😊"),
+    ];
+    let mut known = HashSet::new();
+    known.insert("a_prev".to_string());
+    let picked = pick_new_assistant_reply(&known, phone_send_ts, &msgs)
+      .expect("手机快 30 秒也必须认出本轮回复");
+    assert_eq!(picked.id, "a_now");
+
+    // 2) WebSocket 增量：同样不能被「发送时间」过滤掉
+    let mut acc = CueStreamAccumulator {
+      expected_user_msg_id: Some("u_local".to_string()),
+      send_started_ms: phone_send_ts,
+      snapshot_ok: false,
+      ..CueStreamAccumulator::default()
+    };
+    acc.known_ids = known;
+    let delta = serde_json::json!({
+      "type": "event",
+      "sessionId": "s1",
+      "event": {
+        "type": "chatDelta",
+        "id": "d1",
+        "targetEventId": "a_now",
+        "sender": "assistant",
+        "timestamp": reply_ts + 500,
+        "delta": { "content": "收到，测试消息看到了 😊" }
+      }
+    });
+    assert!(acc.push_frame(&delta, "s1"));
+    assert_eq!(acc.combined_text(), "收到，测试消息看到了 😊");
+    assert!(acc.user_msg_acked);
+  }
+
+  /// 快照成功时下界用服务端时间戳：哪怕手机快 5 分钟、且快照里漏了一条旧 id，
+  /// 旧事件依然被挡在外面，本轮新回复照旧进来。
+  #[test]
+  fn snapshot_floor_uses_server_clock_not_phone_clock() {
+    let server_now = 1_765_000_000_000u64;
+    let phone_now = server_now + 300_000; // 手机快 5 分钟
+    let mut acc = CueStreamAccumulator {
+      expected_user_msg_id: Some("u_local".to_string()),
+      send_started_ms: phone_now,
+      snapshot_ok: true,
+      pre_send_max_ts: server_now,
+      ..CueStreamAccumulator::default()
+    };
+    acc.known_ids.insert("a_prev".to_string());
+
+    let ghost = serde_json::json!({
+      "type": "event",
+      "sessionId": "s1",
+      "event": { "type": "chat", "id": "a_ghost", "sender": "assistant", "timestamp": server_now - 40_000, "content": "更早的回复" }
+    });
+    assert!(!acc.push_frame(&ghost, "s1"));
+    assert_eq!(acc.combined_text(), "");
+
+    let fresh = serde_json::json!({
+      "type": "event",
+      "sessionId": "s1",
+      "event": { "type": "chat", "id": "a_now", "sender": "assistant", "timestamp": server_now + 2_000, "content": "本轮回复" }
+    });
+    assert!(acc.push_frame(&fresh, "s1"));
+    assert_eq!(acc.combined_text(), "本轮回复");
+
+    // 快照下界同样适用于 HTTP 对账
+    let msgs = vec![
+      remote_msg("a_prev", "assistant", server_now - 5_000, "上一轮"),
+      remote_msg("a_now", "assistant", server_now + 2_000, "本轮回复"),
+    ];
+    let known: HashSet<String> = ["a_prev".to_string()].into_iter().collect();
+    let floor = cue_reply_floor_ms(true, server_now, phone_now);
+    let picked = pick_new_assistant_reply_after(&known, floor, &msgs).expect("新回复要在快照下界之上");
+    assert_eq!(picked.id, "a_now");
+  }
+
+  #[test]
+  fn snapshot_failure_widens_local_clock_tolerance_to_2min() {
+    // 快照失败 → 退回手机时钟，容忍 120 秒；90 秒的偏差仍能接住。
+    let server_send_ts = 1_765_000_000_000u64;
+    let phone_send_ts = server_send_ts + 90_000;
+    let floor = cue_reply_floor_ms(false, 0, phone_send_ts);
+    assert_eq!(floor, phone_send_ts - CUE_CLOCK_SKEW_TOLERANCE_MS);
+    let msgs = vec![remote_msg("a_now", "assistant", server_send_ts + 5_000, "迟到但有效的回复")];
+    let known: HashSet<String> = HashSet::new();
+    assert!(pick_new_assistant_reply_after(&known, floor, &msgs).is_some());
   }
 }
