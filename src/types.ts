@@ -469,6 +469,10 @@ export interface GroupChatRecord {
   memberRoles: GroupMemberRole[];
   workflowMode?: GroupWorkflowMode;
   maxRelayHops?: number;
+  /** 自动接力（agent → agent @ 传递）的跳数上限，默认 8。 */
+  maxAgentHops?: number;
+  /** 跨 AI 交接包；非空表示这个群是从别的会话交接过来的。 */
+  handoffContext?: string;
   threadBindings?: GroupThreadBinding[];
   orchestration?: GroupOrchestrationRun | null;
 }

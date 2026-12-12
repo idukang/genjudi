@@ -1234,4 +1234,12 @@ export const english = {
   "带账号密码的代理在安卓内嵌浏览器里不生效（会直连）": "Proxies with credentials do not apply to Android WebView (it connects directly)",
   "仅网页对话": "Web chat only",
   "未登录账号可单独打开网页对话；暂不参与手机端自动接力": "Web accounts open a separate chat; they do not take part in mobile auto hand-offs yet",
+  "交接": "Hand off",
+  "交接给其他 AI": "Hand off to another AI",
+  "把这段对话交接给另一个 AI 继续": "Hand this conversation to another AI and keep going",
+  "交接给其他 AI：按固定规则打包原始目标、最近完整回合与共享上下文（不调用任何模型），新建线程交给目标 AI 接着做。": "Hand off to another AI: pack the original goal, the latest complete turns, and the shared context by fixed rules (no model calls), then open a new thread for the target AI to continue.",
+  "当前群还没有可用成员，请先添加或登录一个 AI 账号。": "This group has no usable member yet. Add or sign in to an AI account first.",
+  "自动接力跳数上限": "Auto hand-off hop limit",
+  "A2A 接力模式：成员回复正文包含 @成员 会自动触发下一跳，达到上限 {0} 跳后暂停并留系统提示": "A2A relay: an @mention in a reply triggers the next hop; after {0} hops it pauses with a system note",
+  "{0}跳": "{0} hop(s)",
 } as const;

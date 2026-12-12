@@ -104,6 +104,7 @@
     "allow-upsert-external-agent",
     "allow-delete-external-agent",
     "allow-update-group-workflow",
+    "allow-start-group-handoff",
     "allow-reset-group-thread-binding",
     "allow-get-site-adapters",
     "allow-save-site-adapter-overrides",

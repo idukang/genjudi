@@ -8749,6 +8749,10 @@ body,
   gap: 8px;
 }
 
+.group-handoff-popover {
+  margin: 6px 10px 4px;
+}
+
 .wx-target-popover-head {
   display: flex;
   align-items: center;

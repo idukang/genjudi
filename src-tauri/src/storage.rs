@@ -19,6 +19,10 @@ fn default_relay_hops() -> u8 {
   2
 }
 
+fn default_max_agent_hops() -> u32 {
+  crate::group_delta::DEFAULT_MAX_AGENT_HOPS
+}
+
 fn default_silent_sync_interval_mins() -> u16 {
   15
 }
@@ -857,6 +861,20 @@ pub struct GroupChatMessage {
   pub adopted: bool,
 }
 
+/// 群聊成员的投递游标：记录它上次被唤醒时已经看到的最新消息。
+///
+/// `last_delivered_msg_id` 指向群聊 `messages` 里的一条消息 id；消息被裁剪或不存在时
+/// 视为没有游标（下一次唤醒按最近窗口投递）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMemberCursor {
+  pub member: AccountKey,
+  #[serde(default)]
+  pub last_delivered_msg_id: String,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupChatRecord {
@@ -878,10 +896,49 @@ pub struct GroupChatRecord {
   pub workflow_mode: GroupWorkflowMode,
   #[serde(default = "default_relay_hops")]
   pub max_relay_hops: u8,
+  /// 自动接力（agent → agent）的跳数上限；达上限后暂停自动接力并留下系统说明。
+  #[serde(default = "default_max_agent_hops")]
+  pub max_agent_hops: u32,
+  /// 每个成员各自的增量投递游标。
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub member_cursors: Vec<GroupMemberCursor>,
+  /// 跨 AI 交接包（纯规则生成）；非空时会在本群成员的回合里作为背景资料。
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub handoff_context: String,
   #[serde(default)]
   pub thread_bindings: Vec<GroupThreadBinding>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub orchestration: Option<GroupOrchestrationRun>,
+}
+
+impl GroupChatRecord {
+  /// 静默回合：把只回了 `[[NO_REPLY]]` 的占位卡片从消息列表里抽掉，不留空气泡。
+  pub fn drop_silent_reply(&mut self, msg_id: &str) -> bool {
+    let before = self.messages.len();
+    self.messages.retain(|m| m.id != msg_id);
+    self.messages.len() != before
+  }
+
+  /// 该成员上次被唤醒时已经看到的最新消息 id。
+  pub fn member_cursor(&self, member: &AccountKey) -> Option<&GroupMemberCursor> {
+    self.member_cursors.iter().find(|c| &c.member == member)
+  }
+
+  /// 写入 / 更新成员投递游标（成员数有上限，不会无限增长）。
+  pub fn set_member_cursor(&mut self, member: &AccountKey, msg_id: String, at_ms: u64) -> bool {
+    if let Some(cur) = self.member_cursors.iter_mut().find(|c| &c.member == member) {
+      let changed = cur.last_delivered_msg_id != msg_id;
+      cur.last_delivered_msg_id = msg_id;
+      cur.updated_at_ms = at_ms;
+      return changed;
+    }
+    self.member_cursors.push(GroupMemberCursor {
+      member: member.clone(),
+      last_delivered_msg_id: msg_id,
+      updated_at_ms: at_ms,
+    });
+    true
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2023,6 +2080,62 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .and_then(|v| v.as_u64())
         .map(|n| n.clamp(1, 3) as u8)
         .unwrap_or_else(default_relay_hops);
+      let max_agent_hops = item_obj
+        .get("maxAgentHops")
+        .or_else(|| item_obj.get("max_agent_hops"))
+        .and_then(|v| v.as_u64())
+        .map(|n| crate::group_delta::clamp_max_agent_hops(n as u32))
+        .unwrap_or_else(default_max_agent_hops);
+
+      let mut member_cursors: Vec<GroupMemberCursor> = Vec::new();
+      if let Some(cur_arr) = item_obj
+        .get("memberCursors")
+        .or_else(|| item_obj.get("member_cursors"))
+        .and_then(|v| v.as_array())
+      {
+        for cur_val in cur_arr {
+          let Some(cur_obj) = cur_val.as_object() else {
+            dirty = true;
+            continue;
+          };
+          let Some(c_key) = cur_obj.get("member").and_then(parse_key_or_legacy_muse) else {
+            dirty = true;
+            continue;
+          };
+          let last_delivered_msg_id = cur_obj
+            .get("lastDeliveredMsgId")
+            .or_else(|| cur_obj.get("last_delivered_msg_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+          if !members.contains(&c_key)
+            || member_cursors.iter().any(|c: &GroupMemberCursor| c.member == c_key)
+          {
+            dirty = true;
+            continue;
+          }
+          let updated_at_ms = cur_obj
+            .get("updatedAtMs")
+            .or_else(|| cur_obj.get("updated_at_ms"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+          member_cursors.push(GroupMemberCursor {
+            member: c_key,
+            last_delivered_msg_id,
+            updated_at_ms,
+          });
+        }
+      }
+      let handoff_context = item_obj
+        .get("handoffContext")
+        .or_else(|| item_obj.get("handoff_context"))
+        .and_then(|v| v.as_str())
+        .map(|s| {
+          crate::group_delta::truncate_utf8(s, crate::group_delta::HANDOFF_PACKET_BYTE_BUDGET)
+            .0
+            .to_string()
+        })
+        .unwrap_or_default();
 
       let mut thread_bindings = Vec::new();
       if let Some(tb_arr) = item_obj
@@ -2139,6 +2252,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         member_roles,
         workflow_mode,
         max_relay_hops,
+        max_agent_hops,
+        member_cursors,
+        handoff_context,
         thread_bindings,
         orchestration,
       });

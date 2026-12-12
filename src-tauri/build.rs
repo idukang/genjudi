@@ -90,6 +90,7 @@ const APP_COMMANDS: &[&str] = &[
   "upsert_external_agent",
   "delete_external_agent",
   "update_group_workflow",
+  "start_group_handoff",
   "reset_group_thread_binding",
   "get_site_adapters",
   "save_site_adapter_overrides",

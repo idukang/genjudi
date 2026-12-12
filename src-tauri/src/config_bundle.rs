@@ -28,6 +28,8 @@ pub struct GroupBackup {
   #[serde(default)]
   pub max_relay_hops: Option<u8>,
   #[serde(default)]
+  pub max_agent_hops: Option<u32>,
+  #[serde(default)]
   pub created_at_ms: u64,
 }
 
@@ -90,6 +92,7 @@ fn group_to_backup(group: &GroupChatRecord) -> GroupBackup {
     member_roles: group.member_roles.clone(),
     workflow_mode: group.workflow_mode,
     max_relay_hops: Some(group.max_relay_hops),
+    max_agent_hops: Some(group.max_agent_hops),
     created_at_ms: group.created_at_ms,
   }
 }
@@ -269,6 +272,9 @@ pub fn apply_bundle(
         if let Some(hops) = group.max_relay_hops {
           existing.max_relay_hops = hops.clamp(1, 3);
         }
+        if let Some(hops) = group.max_agent_hops {
+          existing.max_agent_hops = crate::group_delta::clamp_max_agent_hops(hops);
+        }
         summary.groups_updated += 1;
       }
       None => {
@@ -294,6 +300,12 @@ pub fn apply_bundle(
             .max_relay_hops
             .map(|hops| hops.clamp(1, 3))
             .unwrap_or(DEFAULT_RELAY_HOPS),
+          max_agent_hops: group
+            .max_agent_hops
+            .map(crate::group_delta::clamp_max_agent_hops)
+            .unwrap_or(crate::group_delta::DEFAULT_MAX_AGENT_HOPS),
+          member_cursors: Vec::new(),
+          handoff_context: String::new(),
           thread_bindings: Vec::new(),
           orchestration: None,
         });
@@ -400,6 +412,9 @@ mod tests {
       member_roles: Vec::new(),
       workflow_mode: Default::default(),
       max_relay_hops: 2,
+      max_agent_hops: crate::group_delta::DEFAULT_MAX_AGENT_HOPS,
+      member_cursors: Vec::new(),
+      handoff_context: String::new(),
       thread_bindings: Vec::new(),
       orchestration: None,
     });

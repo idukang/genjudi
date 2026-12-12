@@ -1,5 +1,6 @@
 mod config_bundle;
 mod cue_callback;
+mod group_delta;
 mod group_orchestration;
 mod group_transport;
 mod platform;
@@ -1620,13 +1621,28 @@ async fn update_group_workflow(
   group_id: String,
   workflow_mode: GroupWorkflowMode,
   max_relay_hops: u8,
+  max_agent_hops: Option<u32>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改协作模式".to_string());
   }
   mgr
-    .update_group_workflow(group_id, workflow_mode, max_relay_hops)
+    .update_group_workflow(group_id, workflow_mode, max_relay_hops, max_agent_hops)
     .await
+}
+
+#[tauri::command]
+async fn start_group_handoff(
+  mgr: State<'_, Arc<SessionManager>>,
+  app: AppHandle,
+  webview: tauri::Webview,
+  group_id: String,
+  target: AccountKey,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以交接会话".to_string());
+  }
+  mgr.start_group_handoff(&app, group_id, target).await
 }
 
 #[tauri::command]
@@ -2204,6 +2220,7 @@ pub fn run() {
       upsert_external_agent,
       delete_external_agent,
       update_group_workflow,
+      start_group_handoff,
       reset_group_thread_binding,
       get_site_adapters,
       save_site_adapter_overrides,

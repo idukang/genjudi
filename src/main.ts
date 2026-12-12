@@ -1711,6 +1711,8 @@ let desktopSearchQuery = "";
 let desktopQuickMenuOpen = false;
 let desktopDrawerOpen = false;
 let groupTargetPopoverOpen = false;
+let groupHandoffOpen = false;
+let groupHandoffBusy = false;
 const desktopCollapsedGroups = new Set<string>(loadStringSetStorage(DESKTOP_COLLAPSED_GROUPS_KEY));
 const desktopPinnedIds = new Set<string>(loadStringSetStorage(DESKTOP_PINNED_IDS_KEY));
 
@@ -9345,12 +9347,54 @@ function formatReviewStageChain(labels: string[]): string {
     .join(" → ");
 }
 
+const DEFAULT_MAX_AGENT_HOPS = 8;
+const MAX_AGENT_HOPS_CAP = 24;
+
+function clampAgentHops(raw: number | undefined | null): number {
+  const n = typeof raw === "number" && Number.isFinite(raw) ? raw : DEFAULT_MAX_AGENT_HOPS;
+  return Math.min(MAX_AGENT_HOPS_CAP, Math.max(1, Math.round(n)));
+}
+
+function renderAgentHopButtons(current: number): string {
+  return [1, 2, 4, 8, 12]
+    .map(
+      (hops) =>
+        `<button class="workflow-hop-btn ${current === hops ? "active" : ""}" data-agent-hops="${hops}" type="button">${tHtml("{0}跳", hops)}</button>`
+    )
+    .join("");
+}
+
+function renderGroupHandoffPopover(state: ManagerSnapshot, activeGroup: GroupChatRecord): string {
+  if (!groupHandoffOpen) return "";
+  const chips = activeGroup.members
+    .map((m) => ({ key: m, meta: resolveMemberMeta(state, m) }))
+    .filter((x) => !x.meta.loggedOut)
+    .map(
+      ({ key, meta }) =>
+        `<button class="group-target-chip" type="button" data-handoff-target="1" data-handoff-provider="${escapeHtml(key.providerId)}" data-handoff-uuid="${escapeHtml(key.uuid)}" ${groupHandoffBusy ? "disabled" : ""}>${escapeHtml(meta.alias)}${meta.isExternal ? tHtml("（API）") : `(${escapeHtml(memberProviderTag(key.providerId))})`}</button>`
+    )
+    .join("");
+  return `
+    <div class="wx-target-popover group-handoff-popover">
+      <div class="wx-target-popover-head">
+        <span>${tHtml("交接给其他 AI：按固定规则打包原始目标、最近完整回合与共享上下文（不调用任何模型），新建线程交给目标 AI 接着做。")}</span>
+        <button id="group-handoff-close" class="wx-drawer-close" type="button">×</button>
+      </div>
+      ${
+        chips
+          ? `<div class="group-target-chips grouped">${chips}</div>`
+          : `<div class="modal-hint">${tHtml("当前群还没有可用成员，请先添加或登录一个 AI 账号。")}</div>`
+      }
+    </div>
+  `;
+}
+
 function formatComposerHintText(
   draft: string,
   selectedTargets: AccountKey[],
   members: Array<{ key: AccountKey; alias: string; categoryId: string }>,
   workflowMode: GroupWorkflowMode = "parallel",
-  maxRelayHops = 2,
+  maxAgentHops = DEFAULT_MAX_AGENT_HOPS,
   selectedAutoChannels: Array<{ id: string; label: string }> = []
 ): string {
   const inline = extractComposerAtMentions(draft, members);
@@ -9358,7 +9402,7 @@ function formatComposerHintText(
     workflowMode === "review"
       ? t(" · 评审流（初稿 → 评审 → 定稿）")
       : workflowMode === "a2a_relay"
-        ? t(" · A2A接力（最多 {0} 跳）", maxRelayHops)
+        ? t(" · A2A接力（最多 {0} 跳）", maxAgentHops)
         : "";
   if (inline.hasMention) {
     if (inline.isAll) {
@@ -9407,7 +9451,7 @@ function formatComposerHintText(
     return t("评审流模式：按成员顺序串行执行（初稿 → 交叉评审 → 综合定稿）；按顺序点选上方成员或在正文按顺序 @ 可自定义先后顺序");
   }
   if (workflowMode === "a2a_relay") {
-    return t("A2A 接力模式：成员回复正文包含 @成员 将自动触发下一跳（上限 {0} 跳）", maxRelayHops);
+    return t("A2A 接力模式：成员回复正文包含 @成员 会自动触发下一跳，达到上限 {0} 跳后暂停并留系统提示", maxAgentHops);
   }
   return "向全体成员发送（输入 @ 可点名，Enter 发送，Shift+Enter 换行）";
 }
@@ -10018,7 +10062,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     }
     return workflowMode === mode;
   };
-  const maxRelayHops = activeGroup.maxRelayHops ?? 2;
+  const maxAgentHops = clampAgentHops(activeGroup.maxAgentHops);
   const draftVal = groupDrafts[activeGroup.id] ?? "";
   const selectedTargets = (groupTargets[activeGroup.id] ?? []).filter((t) =>
     activeGroup.members.some((m) => sameAccountKey(m, t))
@@ -10100,7 +10144,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     selectedTargets,
     composerMembers,
     workflowMode,
-    maxRelayHops,
+    maxAgentHops,
     selectedAutoChannels
   );
   const knowledgeCount =
@@ -10473,6 +10517,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             <div class="group-export-hint">${escapeHtml(groupMarkdownExport.note)}</div>
           </div>`
         : ""}
+      ${renderGroupHandoffPopover(state, activeGroup)}
       ${renderOrchestrationPanel(state, activeGroup)}
       ${renderComparePanel(state, activeGroup)}
       ${isMobile ? renderMobileGroupCapabilityBanner(state, activeGroup) : ""}
@@ -10496,10 +10541,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               }
               ${
                 workflowMode === "a2a_relay"
-                  ? `<div class="workflow-hops-group compact">
-                      <button class="workflow-hop-btn ${maxRelayHops === 1 ? "active" : ""}" data-relay-hops="1" type="button">${tHtml("1跳")}</button>
-                      <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${tHtml("2跳")}</button>
-                      <button class="workflow-hop-btn ${maxRelayHops === 3 ? "active" : ""}" data-relay-hops="3" type="button">${tHtml("3跳")}</button>
+                  ? `<div class="workflow-hops-group compact" title="${tHtml("自动接力跳数上限")}">
+                      ${renderAgentHopButtons(maxAgentHops)}
                     </div>`
                   : ""
               }
@@ -10513,7 +10556,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                       <button id="group-new-topic-clean-btn" class="btn" type="button">${tHtml("全清空")}</button>
                       <button id="group-new-topic-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
                     </div>`
-                  : `<button id="group-new-topic-btn" class="wx-toolbar-chip" type="button" title="${tHtml("清空记录并让网页成员新开对话")}">${tHtml("新话题")}</button>
+                  : `<button id="group-handoff-btn" class="wx-toolbar-chip ${groupHandoffOpen ? "active" : ""}" type="button" title="${tHtml("把这段对话交接给另一个 AI 继续")}">${tHtml("交接")}</button>
+                     <button id="group-new-topic-btn" class="wx-toolbar-chip" type="button" title="${tHtml("清空记录并让网页成员新开对话")}">${tHtml("新话题")}</button>
                      ${canPinRound ? `<button id="group-pin-round-btn" class="wx-toolbar-chip" type="button" title="${tHtml("沉淀最近一轮结论至共享上下文")}">${ICON_PIN}<span>${tHtml("沉淀结论")}</span></button>` : ""}`
               }
             </div>
@@ -10543,12 +10587,11 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             <button class="workflow-mode-btn ${workflowButtonActive("a2a_relay") ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("A2A 接力")}</button>
           </div>
           ${orchestrationMode ? `<button id="group-orchestration-launch-btn" class="mini-btn primary-text" type="button">${tHtml("⚙ 配置公司构架流程")}</button>` : ""}
+          <button id="group-handoff-btn" class="mini-btn ${groupHandoffOpen ? "primary-text" : ""}" type="button">${tHtml("交接给其他 AI")}</button>
           ${workflowMode === "a2a_relay" ? `
             <div class="workflow-hops-group">
               <span class="workflow-label">${tHtml("接力上限")}</span>
-              <button class="workflow-hop-btn ${maxRelayHops === 1 ? "active" : ""}" data-relay-hops="1" type="button">${tHtml("1跳")}</button>
-              <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${tHtml("2跳")}</button>
-              <button class="workflow-hop-btn ${maxRelayHops === 3 ? "active" : ""}" data-relay-hops="3" type="button">${tHtml("3跳")}</button>
+              ${renderAgentHopButtons(maxAgentHops)}
             </div>
           ` : ""}
         </div>
@@ -12220,23 +12263,60 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         groupId: activeGroup.id,
         workflowMode: mode,
         maxRelayHops: activeGroup.maxRelayHops ?? 2,
+        maxAgentHops: clampAgentHops(activeGroup.maxAgentHops),
       });
     });
   });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-relay-hops]").forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>("[data-agent-hops]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none" || !state.activeGroupId) return;
-      const hops = Number(btn.dataset.relayHops ?? "2");
+      const hops = clampAgentHops(Number(btn.dataset.agentHops));
       const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
-      if (!activeGroup || !Number.isFinite(hops) || (activeGroup.maxRelayHops ?? 2) === hops) {
+      if (!activeGroup || clampAgentHops(activeGroup.maxAgentHops) === hops) {
         return;
       }
       await callCommand("update_group_workflow", {
         groupId: activeGroup.id,
         workflowMode: activeGroup.workflowMode ?? "a2a_relay",
-        maxRelayHops: hops,
+        maxRelayHops: Math.min(3, hops),
+        maxAgentHops: hops,
       });
+    });
+  });
+
+  document.querySelector("#group-handoff-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (modal.kind !== "none") return;
+    groupHandoffOpen = !groupHandoffOpen;
+    rerenderPreservingScroll();
+  });
+
+  document.querySelector("#group-handoff-close")?.addEventListener("click", () => {
+    groupHandoffOpen = false;
+    rerenderPreservingScroll();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-handoff-target]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "none" || !state.activeGroupId || groupHandoffBusy) return;
+      const providerId = btn.dataset.handoffProvider;
+      const uuid = btn.dataset.handoffUuid;
+      if (!providerId || !uuid) return;
+      groupHandoffBusy = true;
+      btn.disabled = true;
+      try {
+        const ok = await callCommand("start_group_handoff", {
+          groupId: state.activeGroupId,
+          target: { providerId, uuid },
+        });
+        if (ok) {
+          groupHandoffOpen = false;
+        }
+      } finally {
+        groupHandoffBusy = false;
+        rerenderPreservingScroll();
+      }
     });
   });
 
@@ -12566,7 +12646,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       categoryId: resolveMemberCategory(state, m).id,
     }));
     const activeWorkflowMode: GroupWorkflowMode = activeGroup?.workflowMode ?? "parallel";
-    const activeRelayHops = activeGroup?.maxRelayHops ?? 2;
+    const activeRelayHops = clampAgentHops(activeGroup?.maxAgentHops);
     const composerCategories = activeGroup
       ? groupByMemberCategory(
           state,
