@@ -276,9 +276,10 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         invoke.reject(AccountSessionLanguage.text("系统「下载」拒绝了写入", "Downloads rejected the write"))
                         return@thread
                     }
-                    resolver.openOutputStream(uri).use { output ->
-                        if (output == null) throw IllegalStateException("openOutputStream returned null")
-                        FileInputStream(source).use { input -> input.copyTo(output) }
+                    val output = resolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("系统「下载」无法打开写入通道")
+                    output.use { out ->
+                        FileInputStream(source).use { input -> input.copyTo(out) }
                     }
                     values.clear()
                     values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)

@@ -53,7 +53,6 @@ const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
 const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
 #[cfg(desktop)]
 const MAX_WARM_DESKTOP_VIEWS: usize = 10;
-#[cfg(desktop)]
 /// 流式 patch 的合并节流：8 Hz（125 ms）。整轮结束（Done/Error/NeedsAuth）时不受此限。
 const GROUP_STREAM_PATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(125);
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
