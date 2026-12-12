@@ -18,6 +18,7 @@ let composing = false;
 let rateWindowStart = 0;
 let rateWindowCount = 0;
 let emitDisabled = false;
+let emitFailures = 0;
 const lastEmitAt = new Map<string, number>();
 const actionTrail: string[] = [];
 
@@ -61,9 +62,15 @@ export function diagEvent(
   for (const [k, v] of Object.entries(fields)) {
     payload[k] = toFieldValue(v);
   }
-  void invoke("diag_log_event", { level, module, fields: payload }).catch(() => {
-    emitDisabled = true;
-  });
+  void invoke("diag_log_event", { level, module, fields: payload })
+    .then(() => {
+      emitFailures = 0;
+    })
+    .catch(() => {
+      emitFailures += 1;
+      // 启动早期偶尔一次失败不应让整场会话都没有日志；连续 3 次才彻底停掉。
+      if (emitFailures >= 3) emitDisabled = true;
+    });
 }
 
 export function diagImeComposing(): boolean {
