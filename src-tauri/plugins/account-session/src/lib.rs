@@ -244,6 +244,39 @@ pub async fn update_account_title(
 }
 
 #[cfg(mobile)]
+pub async fn share_log_file(app: &AppHandle, path: &str) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "shareLog",
+      serde_json::json!({ "path": path }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// 导出到系统「下载」（API 29+ 走 MediaStore，不需要存储权限）。
+#[cfg(mobile)]
+pub async fn save_log_to_downloads(app: &AppHandle, path: &str) -> Result<String, String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  let value = bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "saveLogToDownloads",
+      serde_json::json!({ "path": path }),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+  Ok(value
+    .get("message")
+    .and_then(|v| v.as_str())
+    .unwrap_or("已保存")
+    .to_string())
+}
+
+#[cfg(mobile)]
 pub async fn close_active_session(app: &AppHandle, switch_seq: u64) -> Result<(), String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
   bridge

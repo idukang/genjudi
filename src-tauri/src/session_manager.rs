@@ -54,6 +54,8 @@ const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
 #[cfg(desktop)]
 const MAX_WARM_DESKTOP_VIEWS: usize = 10;
 #[cfg(desktop)]
+/// 流式 patch 的合并节流：8 Hz（125 ms）。整轮结束（Done/Error/NeedsAuth）时不受此限。
+const GROUP_STREAM_PATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(125);
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
 #[cfg(desktop)]
 const GROUP_IDLE_RECLAIM_MS: u64 = 10 * 60 * 1000;
@@ -4555,6 +4557,10 @@ struct InnerState {
   /// 已经把交接包放进过某个成员回合的（群聊, 成员），避免每轮重复塞 16 KiB 背景。
   #[cfg_attr(not(desktop), allow(dead_code))]
   group_handoff_delivered: HashSet<(String, AccountKey)>,
+  /// 流式增量事件的合并节流：同一张卡 125 ms 内只向前端发一次 patch。
+  last_stream_emit: HashMap<(String, String), std::time::Instant>,
+  /// 两段式投递游标：构建提示词时只算「下一站」，回合成功（卡片 Done）后才真正提交。
+  pending_member_cursors: HashMap<(String, AccountKey), String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4782,7 +4788,7 @@ async fn auto_resolve_protocol_approvals(
       };
     };
     rounds += 1;
-    eprintln!(
+    crate::diag_trace!(
       "[protocol-auto-approve] {:?} round={} aid={} decision={}",
       provider_id, rounds, approval.approval_id, decision
     );
@@ -4878,6 +4884,50 @@ pub struct AiReplyNotificationPayload {
   pub only_when_background: bool,
 }
 
+/// 流式增量事件：只带这张卡自己的内容，前端按 `data-msg-id` 局部更新，不重建整棵树。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMessagePatch {
+  pub group_id: String,
+  pub msg_id: String,
+  pub status: GroupReplyStatus,
+  /// 增量正文（仅这一条）；前端拿它替换该气泡的文本节点。
+  pub content: Option<String>,
+  pub content_len: usize,
+  pub error: Option<String>,
+  pub duration_ms: Option<u64>,
+  pub started_at_ms: Option<u64>,
+  /// 发送者 uuid 前 6 位，只用于前端校验气泡没被换人。
+  pub sender: Option<String>,
+}
+
+/// 1:1 直聊的流式增量事件（与群聊同构，只是定位键换成 provider + 账号）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectMessagePatch {
+  pub provider_id: String,
+  pub account_uuid: String,
+  pub msg_id: String,
+  pub status: GroupReplyStatus,
+  pub content: Option<String>,
+  pub content_len: usize,
+  pub stage_label: Option<String>,
+  pub error: Option<String>,
+}
+
+/// 一次消息状态变化要发什么：轻量 patch、完整快照，或什么都不发（被节流掉）。
+enum GroupStateEmit {
+  #[allow(dead_code)]
+  None,
+  Patch(GroupMessagePatch),
+  Snapshot(Box<ManagerSnapshot>, Option<(String, String)>),
+}
+
+enum DirectReplyEmit {
+  Patch(DirectMessagePatch),
+  Snapshot(ManagerSnapshot, Option<(String, String)>),
+}
+
 pub struct SessionManager {
   current_seq: Arc<AtomicU64>,
   active_view_id: Arc<AtomicU64>,
@@ -4908,6 +4958,9 @@ pub struct SessionManager {
   dot_oauth_pending: std::sync::Mutex<Option<DotOAuthPending>>,
   direct_inflight_cancels:
     std::sync::Mutex<HashMap<(ProviderId, String, String), tokio::sync::oneshot::Sender<()>>>,
+  /// 被用户「停止」掉的群聊回合：(groupId, msgId)。回合在等待协议回复时轮询这个集合，
+  /// 命中就把底层请求的 future 直接丢掉（不是等它 10 分钟超时）。
+  group_turn_cancels: std::sync::Mutex<HashSet<(String, String)>>,
   cue_listeners: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
   inner: Mutex<InnerState>,
 }
@@ -4973,6 +5026,7 @@ impl SessionManager {
       hark_login_state: std::sync::Mutex::new(PendingHarkLoginState::default()),
       dot_oauth_pending: std::sync::Mutex::new(None),
       direct_inflight_cancels: std::sync::Mutex::new(HashMap::new()),
+      group_turn_cancels: std::sync::Mutex::new(HashSet::new()),
       cue_listeners: std::sync::Mutex::new(HashMap::new()),
       inner: Mutex::new(InnerState {
         store_path,
@@ -5022,6 +5076,8 @@ impl SessionManager {
         protocol_capture_enabled: false,
         orchestration_stop: HashSet::new(),
         group_handoff_delivered: HashSet::new(),
+        last_stream_emit: HashMap::new(),
+        pending_member_cursors: HashMap::new(),
       }),
     }
   }
@@ -12174,7 +12230,7 @@ impl SessionManager {
     pending_approval: Option<Option<DirectApprovalRequest>>,
     persist: bool,
   ) {
-    let (snap, notify_info) = {
+    let outcome = {
       let mut locked = self.inner.lock().await;
       let display_alias = locked
         .store
@@ -12246,27 +12302,71 @@ impl SessionManager {
       } else {
         None
       };
+      let content_now = msg.content.clone();
+      let stage_now = msg.stage_label.clone();
+      let error_now = msg.error.clone();
       if persist {
         let _ = save_store_atomic(&locked.store_path, &locked.store);
         if status == GroupReplyStatus::Done {
           self.mark_store_dirty();
         }
       }
-      (Self::snapshot_from_locked(&locked), notify_info)
+      let patch_key = (
+        format!("direct:{}", provider_id.as_str()),
+        format!("{account_uuid}:{msg_id}"),
+      );
+      let terminal = matches!(
+        status,
+        GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+      );
+      let patch_only = status == GroupReplyStatus::Streaming && !persist && notify_info.is_none();
+      if terminal {
+        locked.last_stream_emit.remove(&patch_key);
+      }
+      if patch_only {
+        let now = std::time::Instant::now();
+        let allow = locked
+          .last_stream_emit
+          .get(&patch_key)
+          .is_none_or(|last| now.duration_since(*last) >= GROUP_STREAM_PATCH_INTERVAL);
+        if !allow {
+          return;
+        }
+        locked.last_stream_emit.insert(patch_key, now);
+        DirectReplyEmit::Patch(DirectMessagePatch {
+          provider_id: provider_id.as_str().to_string(),
+          account_uuid: account_uuid.to_string(),
+          msg_id: msg_id.to_string(),
+          status,
+          content: Some(content_now),
+          content_len: 0,
+          stage_label: stage_now,
+          error: error_now,
+        })
+      } else {
+        DirectReplyEmit::Snapshot(Self::snapshot_from_locked(&locked), notify_info)
+      }
     };
-    self.emit_snapshot(app, &snap);
-    if let Some((title, body)) = notify_info {
-      self
-        .notify_ai_reply(
-          app,
-          "direct",
-          title,
-          body,
-          Some(provider_id.as_str().to_string()),
-          Some(account_uuid.to_string()),
-          None,
-        )
-        .await;
+    match outcome {
+      DirectReplyEmit::Patch(patch) => {
+        let _ = app.emit("direct-msg-patch", &patch);
+      }
+      DirectReplyEmit::Snapshot(snapshot, notify_info) => {
+        self.emit_snapshot(app, &snapshot);
+        if let Some((title, body)) = notify_info {
+          self
+            .notify_ai_reply(
+              app,
+              "direct",
+              title,
+              body,
+              Some(provider_id.as_str().to_string()),
+              Some(account_uuid.to_string()),
+              None,
+            )
+            .await;
+        }
+      }
     }
   }
 
@@ -15200,7 +15300,7 @@ impl SessionManager {
           }
         }
         Err(err) => {
-          eprintln!(
+          crate::diag_trace!(
             "[sync-cookie-import] failed {:?} {}: {}",
             key.provider_id, key.uuid, err
           );
@@ -15221,7 +15321,7 @@ impl SessionManager {
           }
         }
         Err(err) => {
-          eprintln!("[sync-dot-oauth-import] failed {}: {}", key.uuid, err);
+          crate::diag_trace!("[sync-dot-oauth-import] failed {}: {}", key.uuid, err);
           if first_cookie_err.is_none() {
             first_cookie_err = Some(err);
           }
@@ -16419,6 +16519,14 @@ impl SessionManager {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let key = AccountKey { provider_id, uuid };
+    crate::diag::info(
+      "acct.switch",
+      &[
+        ("pid", key.provider_id.as_str()),
+        ("uuid", key.uuid.as_str()),
+        ("seq", self.current_seq.load(Ordering::SeqCst).to_string().as_str()),
+      ],
+    );
     self.switch_account_internal(app, key, false).await
   }
 
@@ -22886,6 +22994,14 @@ impl SessionManager {
         &turns,
         group_delta::HANDOFF_PACKET_BYTE_BUDGET,
       );
+      crate::diag::info(
+        "group.handoff",
+        &[
+          ("bytes", packet.bytes.to_string().as_str()),
+          ("turns", turns.len().to_string().as_str()),
+          ("target", target.uuid.chars().take(6).collect::<String>().as_str()),
+        ],
+      );
 
       let mut new_name = format!("{} · 交接", source.name.trim());
       if new_name.chars().count() > 32 {
@@ -23399,7 +23515,7 @@ impl SessionManager {
         return Err("单条群聊消息不能超过 4000 字".to_string());
       }
 
-      let (snap, user_msg_id, workflow_mode, dispatch_jobs) = {
+      let (snap, user_msg_id, workflow_mode, dispatch_jobs, has_explicit_targets) = {
         let mut locked = self.inner.lock().await;
         if !locked.conflicts.is_empty() {
           return Err("存在 UUID 归属冲突，请先处理冲突后再发消息".to_string());
@@ -23417,6 +23533,12 @@ impl SessionManager {
         }
 
         let ts = now_ms();
+        // 用户是否明确点了人（UI 选人 / 正文 @某人）。「发给全体成员」不算明确指定。
+        let has_explicit_targets = {
+          let picked = target_members.as_ref().is_some_and(|v| !v.is_empty());
+          let (mention_all, mentioned) = Self::parse_at_mentions(&trimmed, &eligible_members);
+          picked || (!mention_all && !mentioned.is_empty())
+        };
         let target_accounts = Self::resolve_group_dispatch_targets_locked(
           &mut locked,
           &group_id,
@@ -23474,6 +23596,15 @@ impl SessionManager {
           ..Default::default()
         });
 
+        // A2A 接力（P0-2）：默认「发给全体成员」时只派发第一个成员，其余交给接力扩散。
+        // 之前把全体都塞进 visited，导致接力一次都不会发生（v0.6.6 的「协同不好使」主因）。
+        let mut target_accounts = target_accounts;
+        if workflow_mode == GroupWorkflowMode::A2aRelay
+          && !has_explicit_targets
+          && target_accounts.len() > 1
+        {
+          target_accounts.truncate(1);
+        }
         let total_targets = target_accounts.len();
         let mut jobs = Vec::with_capacity(total_targets);
         for (offset, (member_key, alias, auto_ch)) in target_accounts.into_iter().enumerate() {
@@ -23522,10 +23653,20 @@ impl SessionManager {
           user_id,
           workflow_mode,
           jobs,
+          has_explicit_targets,
         )
       };
 
       self.emit_snapshot(app, &snap);
+      crate::diag::info(
+        "group.send",
+        &[
+          ("gid", group_id.as_str()),
+          ("mode", GroupWorkflowMode::code(workflow_mode)),
+          ("targets", dispatch_jobs.len().to_string().as_str()),
+          ("explicit", if has_explicit_targets { "1" } else { "0" }),
+        ],
+      );
 
       match workflow_mode {
         GroupWorkflowMode::Review if dispatch_jobs.len() >= 2 => {
@@ -23541,8 +23682,17 @@ impl SessionManager {
           });
         }
         GroupWorkflowMode::A2aRelay => {
-          let initial_visited: Vec<AccountKey> =
-            dispatch_jobs.iter().map(|(_, k, _, _, _)| k.clone()).collect();
+          // 明确点了人：这些成员已经各自被派发，visited 先记上，避免互相重复派发；
+          // 默认全体发送：只派第一个成员，visited 留空，接力才能真正扩散出去。
+          let initial_visited: Vec<AccountKey> = if has_explicit_targets {
+            dispatch_jobs.iter().map(|(_, k, _, _, _)| k.clone()).collect()
+          } else {
+            Vec::new()
+          };
+          // 全局轮次预算：所有分支共用同一个计数器，分叉再多也不会把 2 叉树炸开。
+          let budget = Arc::new(std::sync::atomic::AtomicU32::new(
+            group_delta::DEFAULT_GROUP_TURN_BUDGET,
+          ));
           for (order_idx, member_key, msg_id, _, _) in dispatch_jobs {
             let mgr = Arc::clone(self);
             let app_handle = app.clone();
@@ -23550,6 +23700,7 @@ impl SessionManager {
             let uid = user_msg_id.clone();
             let raw_content = trimmed.clone();
             let visited = initial_visited.clone();
+            let budget = Arc::clone(&budget);
             tauri::async_runtime::spawn(async move {
               if order_idx > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis((order_idx as u64) * 40))
@@ -23565,6 +23716,8 @@ impl SessionManager {
                   raw_content,
                   0,
                   visited,
+                  budget,
+                  !has_explicit_targets,
                 )
                 .await;
             });
@@ -23743,6 +23896,74 @@ impl SessionManager {
     }
 
     None
+  }
+
+  fn group_turn_cancelled(&self, group_id: &str, msg_id: &str) -> bool {
+    self
+      .group_turn_cancels
+      .lock()
+      .map(|set| set.contains(&(group_id.to_string(), msg_id.to_string())))
+      .unwrap_or(false)
+  }
+
+  fn clear_group_turn_cancel(&self, group_id: &str, msg_id: &str) {
+    if let Ok(mut set) = self.group_turn_cancels.lock() {
+      set.remove(&(group_id.to_string(), msg_id.to_string()));
+    }
+  }
+
+  /// 用户点「停止」：立刻把这张卡收成「已手动停止」，并通知回合丢掉底层请求。
+  /// v0.6.6 之前群聊没有取消入口，一张卡卡住就永久占着「候场中」并锁死交接。
+  pub async fn cancel_group_message(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) else {
+        return Err("未找到对应的群聊".to_string());
+      };
+      let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) else {
+        return Err("未找到要停止的回复消息".to_string());
+      };
+      if !matches!(
+        m.status,
+        GroupReplyStatus::Queued
+          | GroupReplyStatus::Sending
+          | GroupReplyStatus::Streaming
+          | GroupReplyStatus::WaitingApproval
+      ) {
+        return Err("这张卡片已经结束，无需停止".to_string());
+      }
+      let sender = m.sender.clone();
+      let start = m.started_at_ms.unwrap_or(m.created_at_ms);
+      m.status = GroupReplyStatus::Error;
+      m.error = Some("已手动停止本次生成".to_string());
+      m.stage_label = None;
+      m.pending_approval = None;
+      let now = now_ms();
+      if m.duration_ms.is_none() && now >= start {
+        m.duration_ms = Some(now - start);
+      }
+      if let Some(key) = sender {
+        locked
+          .pending_member_cursors
+          .remove(&(group_id.to_string(), key));
+      }
+      let _ = save_store_atomic(&locked.store_path, &locked.store);
+      Self::snapshot_from_locked(&locked)
+    };
+    if let Ok(mut set) = self.group_turn_cancels.lock() {
+      set.insert((group_id.to_string(), msg_id.to_string()));
+    }
+    self.emit_snapshot(app, &snap);
+    crate::diag::info(
+      "group.cancel",
+      &[("mid", &msg_id.chars().take(12).collect::<String>()), ("ok", "1")],
+    );
+    Ok(snap)
   }
 
   pub async fn retry_group_message(
@@ -24288,7 +24509,7 @@ impl SessionManager {
         }
       }
     }
-    let (snap_opt, notify_info) = {
+    let outcome = {
       let mut locked = self.inner.lock().await;
       let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) else {
         return false;
@@ -24299,6 +24520,17 @@ impl SessionManager {
       };
       let prev_status = m.status;
       let mut changed = prev_status != status;
+      if changed {
+        crate::diag::info(
+          "group.turn",
+          &[
+            ("mid", msg_id),
+            ("st", GroupReplyStatus::code(status)),
+            ("from", GroupReplyStatus::code(prev_status)),
+            ("dur", (now_ms().saturating_sub(m.started_at_ms.unwrap_or(m.created_at_ms))).to_string().as_str()),
+          ],
+        );
+      }
       m.status = status;
       let stamp = now_ms();
       if m.started_at_ms.is_none()
@@ -24348,33 +24580,96 @@ impl SessionManager {
       } else {
         None
       };
+      let sender = m.sender.clone();
+      let is_assistant = m.role == "assistant";
+      let content_now = m.content.clone();
+      let error_now = m.error.clone();
+      let duration_ms = m.duration_ms;
+      let started_at_ms = m.started_at_ms;
+      // 卡片借用到这里结束：两段式游标只在这一刻提交/回滚。
+      if is_assistant {
+        if status == GroupReplyStatus::Done {
+          if let Some(key) = sender.as_ref() {
+            Self::commit_pending_member_cursor(&mut locked, group_id, key);
+          }
+        } else if matches!(
+          status,
+          GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth | GroupReplyStatus::Queued
+        ) {
+          if let Some(key) = sender.as_ref() {
+            locked
+              .pending_member_cursors
+              .remove(&(group_id.to_string(), key.clone()));
+          }
+        }
+      }
       if persist {
         let _ = save_store_atomic(&locked.store_path, &locked.store);
         if status == GroupReplyStatus::Done {
           self.mark_store_dirty();
         }
       }
-      (Some(Self::snapshot_from_locked(&locked)), notify_info)
+
+      // v0.6.7 / P0-1：流式阶段不再每来一段增量就深拷贝整个账号库。
+      // 只更新内存里的这一条，并按 8 Hz 合并成一个轻量 patch 事件推给前端。
+      let patch_key = (group_id.to_string(), msg_id.to_string());
+      let terminal = matches!(
+        status,
+        GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+      );
+      let patch_only = status == GroupReplyStatus::Streaming && !persist && notify_info.is_none();
+      if terminal {
+        locked.last_stream_emit.remove(&patch_key);
+      }
+      if patch_only {
+        let now = std::time::Instant::now();
+        let allow = locked
+          .last_stream_emit
+          .get(&patch_key)
+          .is_none_or(|last| now.duration_since(*last) >= GROUP_STREAM_PATCH_INTERVAL);
+        if !allow {
+          return true;
+        }
+        locked.last_stream_emit.insert(patch_key, now);
+        GroupStateEmit::Patch(GroupMessagePatch {
+          group_id: group_id.to_string(),
+          msg_id: msg_id.to_string(),
+          status,
+          content: Some(content_now),
+          content_len: 0,
+          error: error_now,
+          duration_ms,
+          started_at_ms,
+          sender: sender.map(|k| k.uuid.chars().take(6).collect()),
+        })
+      } else {
+        GroupStateEmit::Snapshot(Box::new(Self::snapshot_from_locked(&locked)), notify_info)
+      }
     };
 
-    if let Some(snap) = snap_opt {
-      self.emit_snapshot(app, &snap);
-      if let Some((title, body)) = notify_info {
-        self
-          .notify_ai_reply(
-            app,
-            "group",
-            title,
-            body,
-            None,
-            None,
-            Some(group_id.to_string()),
-          )
-          .await;
+    match outcome {
+      GroupStateEmit::None => true,
+      GroupStateEmit::Patch(patch) => {
+        let _ = app.emit("group-msg-patch", &patch);
+        true
       }
-      true
-    } else {
-      false
+      GroupStateEmit::Snapshot(snap, notify_info) => {
+        self.emit_snapshot(app, &snap);
+        if let Some((title, body)) = notify_info {
+          self
+            .notify_ai_reply(
+              app,
+              "group",
+              title,
+              body,
+              None,
+              None,
+              Some(group_id.to_string()),
+            )
+            .await;
+        }
+        true
+      }
     }
   }
 
@@ -24943,7 +25238,14 @@ impl SessionManager {
     let is_hark = member_key.provider_id.is_hark();
 
     // 增量投递：只把「上次唤醒后」的新消息交给这个成员，并推进它的游标。
-    let delta_text = Self::build_member_delta_locked(&mut locked, &group, member_key, msg_id, is_hark);
+    let delta_text = Self::build_member_delta_locked(
+      &mut locked,
+      &group,
+      member_key,
+      msg_id,
+      user_msg_id,
+      is_hark,
+    );
 
     // 交接包：只在交接后的第一次唤醒时作为背景资料注入，避免每轮重复 16 KiB。
     let handoff_block = if group.handoff_context.trim().is_empty() {
@@ -25209,6 +25511,21 @@ impl SessionManager {
     Some((system_section, user_section, full_prompt, fingerprint))
   }
 
+  /// 把「预计的下一站」正式提交成成员游标；只在回合成功（卡片 Done）时调用。
+  fn commit_pending_member_cursor(
+    locked: &mut InnerState,
+    group_id: &str,
+    member_key: &AccountKey,
+  ) {
+    let Some(target) = locked
+      .pending_member_cursors
+      .remove(&(group_id.to_string(), member_key.clone()))
+    else {
+      return;
+    };
+    Self::set_member_cursor_locked(locked, group_id, member_key, target);
+  }
+
   /// 推进某个成员在群里的投递游标。
   fn set_member_cursor_locked(
     locked: &mut InnerState,
@@ -25236,6 +25553,7 @@ impl SessionManager {
     group: &GroupChatRecord,
     member_key: &AccountKey,
     current_msg_id: &str,
+    user_msg_id: &str,
     anonymous_speakers: bool,
   ) -> String {
     let cursor_id = group
@@ -25277,6 +25595,14 @@ impl SessionManager {
         continue;
       }
       if m.id == current_msg_id {
+        continue;
+      }
+      // 本轮触发这次发言的用户消息会作为「[当前问题]」单独出现，
+      // 不能再进增量包（v0.6.6 里每个成员每轮都把同一个问题收到两遍）。
+      if !user_msg_id.is_empty() && m.id == user_msg_id {
+        if !blocked {
+          advance_to = Some(m.id.clone());
+        }
         continue;
       }
       let seq = offset as u64 + 1;
@@ -25326,7 +25652,12 @@ impl SessionManager {
 
     let pack = group_delta::pack_delta(&items, group_delta::DELTA_CONTEXT_BYTE_BUDGET);
     if let Some(target) = advance_to {
-      Self::set_member_cursor_locked(locked, &group.id, member_key, target);
+      // 两段式：这里只记「如果这次发送成功，游标应该走到哪」。
+      // 真正提交在卡片变 Done 的时候（见 commit_pending_member_cursor）。
+      // 发送失败 / 被重试时游标不动，新消息不会永久丢失。
+      locked
+        .pending_member_cursors
+        .insert((group.id.clone(), member_key.clone()), target);
     }
     pack.text
   }
@@ -25529,7 +25860,12 @@ impl SessionManager {
       }
     });
 
-    let initial_outcome = if member_key.provider_id.is_hark() {
+    // 用户点「停止」时立刻丢掉底层请求的 future（最多 250 ms 响应），
+    // 而不是让它在后台把额度烧到 10 分钟超时。
+    self.clear_group_turn_cancel(group_id, msg_id);
+    let initial_outcome = tokio::select! {
+      res = async {
+        if member_key.provider_id.is_hark() {
       crate::protocol_hark::send_and_poll_reply(
         proxy_url.as_ref(),
         &cookie_header,
@@ -25578,6 +25914,16 @@ impl SessionManager {
         Some(prog_tx.clone()),
       )
       .await
+        }
+      } => res,
+      _ = async {
+        loop {
+          tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+          if self.group_turn_cancelled(group_id, msg_id) {
+            break;
+          }
+        }
+      } => crate::protocol_client::ProtocolOutcome::FallbackWebView("已手动停止".to_string()),
     };
     let outcome = auto_resolve_protocol_approvals(
       &member_key.provider_id,
@@ -25591,10 +25937,15 @@ impl SessionManager {
     )
     .await;
     let _ = fwd_handle.await;
+    if self.group_turn_cancelled(group_id, msg_id) {
+      // 卡片已经被「停止」写成 Error，这里不要再覆盖成别的状态。
+      self.clear_group_turn_cancel(group_id, msg_id);
+      return Some(None);
+    }
 
     match outcome {
       crate::protocol_client::ProtocolOutcome::Ok(reply) => {
-        eprintln!(
+        crate::diag_trace!(
           "[protocol] {:?} {} -> Ok (text_len={}, media={})",
           member_key.provider_id,
           member_key.uuid,
@@ -25647,7 +25998,7 @@ impl SessionManager {
         Some(Some(reply.text))
       }
       crate::protocol_client::ProtocolOutcome::NeedsAuth(reason) => {
-        eprintln!(
+        crate::diag_trace!(
           "[protocol] {:?} {} -> NeedsAuth: {}",
           member_key.provider_id, member_key.uuid, reason
         );
@@ -25686,7 +26037,7 @@ impl SessionManager {
         Some(None)
       }
       crate::protocol_client::ProtocolOutcome::FallbackWebView(reason) => {
-        eprintln!(
+        crate::diag_trace!(
           "[protocol] {:?} {} -> FallbackWebView: {}",
           member_key.provider_id, member_key.uuid, reason
         );
@@ -25787,7 +26138,7 @@ impl SessionManager {
       picked
     };
 
-    eprintln!("[smoke] found {} authenticated targets", targets.len());
+    crate::diag_trace!("[smoke] found {} authenticated targets", targets.len());
     for (pid, uuid, alias, tz, proxy, entry_url) in targets {
       let Ok(url) = Url::parse(&entry_url) else { continue };
       let cookie_header = {
@@ -25804,7 +26155,7 @@ impl SessionManager {
           String::new()
         }
       };
-      eprintln!(
+      crate::diag_trace!(
         "[smoke] testing {:?} '{}' cookie_len={} proxy={:?}",
         pid,
         alias,
@@ -25813,7 +26164,7 @@ impl SessionManager {
       );
       if pid.is_hark() {
         let sess = crate::protocol_hark::check_session(proxy.as_ref(), &cookie_header).await;
-        eprintln!("[smoke] hark check_session => {:?}", sess);
+        crate::diag_trace!("[smoke] hark check_session => {:?}", sess);
         let reply = crate::protocol_hark::send_and_poll_reply(
           proxy.as_ref(),
           &cookie_header,
@@ -25824,7 +26175,7 @@ impl SessionManager {
           None,
         )
         .await;
-        eprintln!("[smoke] hark send_and_poll_reply => {:?}", reply);
+        crate::diag_trace!("[smoke] hark send_and_poll_reply => {:?}", reply);
       } else if pid.is_cue() {
         let cookie_all = {
           #[cfg(target_os = "macos")]
@@ -25852,7 +26203,7 @@ impl SessionManager {
           }
         };
         let sess = crate::protocol_cue::check_session(proxy.as_ref(), &cookie_all).await;
-        eprintln!("[smoke] cue check_session => {:?}", sess);
+        crate::diag_trace!("[smoke] cue check_session => {:?}", sess);
         let reply = crate::protocol_cue::send_and_stream_reply(
           proxy.as_ref(),
           &cookie_all,
@@ -25862,7 +26213,7 @@ impl SessionManager {
           None,
         )
         .await;
-        eprintln!("[smoke] cue send_and_stream_reply => {:?}", reply);
+        crate::diag_trace!("[smoke] cue send_and_stream_reply => {:?}", reply);
       } else if pid.is_xiaodou() {
         let key_xd = AccountKey {
           provider_id: pid.clone(),
@@ -25873,7 +26224,7 @@ impl SessionManager {
           .await
           .unwrap_or(cookie_header);
         let st = crate::protocol_xiaodou::fetch_account_status(proxy.as_ref(), &cookie_all).await;
-        eprintln!("[smoke] xiaodou status => {:?}", st);
+        crate::diag_trace!("[smoke] xiaodou status => {:?}", st);
         let reply = crate::protocol_xiaodou::send_and_stream_reply(
           proxy.as_ref(),
           &cookie_all,
@@ -25882,14 +26233,14 @@ impl SessionManager {
           None,
         )
         .await;
-        eprintln!("[smoke] xiaodou send_and_stream_reply => {:?}", reply);
+        crate::diag_trace!("[smoke] xiaodou send_and_stream_reply => {:?}", reply);
       } else if pid.is_dot() {
         let dot_pdir = {
           let locked = self.inner.lock().await;
           locked.app_data_dir.join("profiles").join(&uuid)
         };
         let sess = crate::protocol_dot::resolve_session_info(&dot_pdir, proxy.as_ref(), &cookie_header).await;
-        eprintln!("[smoke] dot resolve_session_info => {:?}", sess);
+        crate::diag_trace!("[smoke] dot resolve_session_info => {:?}", sess);
         let reply = crate::protocol_dot::send_and_stream_reply_with_profile(
           &dot_pdir,
           proxy.as_ref(),
@@ -25899,10 +26250,10 @@ impl SessionManager {
           None,
         )
         .await;
-        eprintln!("[smoke] dot send_and_stream_reply => {:?}", reply);
+        crate::diag_trace!("[smoke] dot send_and_stream_reply => {:?}", reply);
       } else {
         let auth = crate::protocol_muse::auth_check(proxy.as_ref(), &cookie_header).await;
-        eprintln!("[smoke] muse auth_check => {:?}", auth);
+        crate::diag_trace!("[smoke] muse auth_check => {:?}", auth);
         let reply = crate::protocol_muse::send_and_stream_reply(
           proxy.as_ref(),
           &cookie_header,
@@ -25911,10 +26262,10 @@ impl SessionManager {
           None,
         )
         .await;
-        eprintln!("[smoke] muse send_and_stream_reply => {:?}", reply);
+        crate::diag_trace!("[smoke] muse send_and_stream_reply => {:?}", reply);
       }
     }
-    eprintln!("[smoke] done, exiting");
+    crate::diag_trace!("[smoke] done, exiting");
     app.exit(0);
   }
 
@@ -26893,11 +27244,39 @@ impl SessionManager {
     visited: &[AccountKey],
     max_per_hop: usize,
   ) -> Vec<AccountKey> {
+    Self::select_a2a_relay_targets_with_fallback(
+      reply_text,
+      speaker,
+      eligible_members,
+      visited,
+      max_per_hop,
+      false,
+    )
+  }
+
+  /// 接力目标选择。
+  ///
+  /// - `reply_text` 里 @ 了人就交给那几个人；`@所有人` 交给全部；
+  /// - `sequential_fallback`：这一轮是「发给全体成员」的自动接力，模型没写 @ 时
+  ///   按成员顺序把接力交给下一个还没发过言的成员——这样「全体成员 + A2A」才真的会
+  ///   一个接一个地协同，而不是只出第一个人的回答。
+  fn select_a2a_relay_targets_with_fallback(
+    reply_text: &str,
+    speaker: &AccountKey,
+    eligible_members: &[(AccountKey, String)],
+    visited: &[AccountKey],
+    max_per_hop: usize,
+    sequential_fallback: bool,
+  ) -> Vec<AccountKey> {
     let (mention_all, mentioned) = Self::parse_at_mentions(reply_text, eligible_members);
     let candidates: Vec<AccountKey> = if mention_all {
       eligible_members.iter().map(|(k, _)| k.clone()).collect()
-    } else {
+    } else if !mentioned.is_empty() {
       mentioned
+    } else if sequential_fallback {
+      eligible_members.iter().map(|(k, _)| k.clone()).collect()
+    } else {
+      Vec::new()
     };
     candidates
       .into_iter()
@@ -27058,8 +27437,35 @@ impl SessionManager {
     raw_user_content: String,
     hop_depth: u8,
     visited: Vec<AccountKey>,
+    budget: Arc<std::sync::atomic::AtomicU32>,
+    sequential: bool,
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
+    // 全局轮次预算：任何分叉都从同一个原子计数器扣，到顶就停并在群里留说明。
+    if budget
+      .fetch_update(
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+        |v| v.checked_sub(1),
+      )
+      .is_err()
+    {
+      self
+        .update_group_message_state(
+          &app,
+          &group_id,
+          &msg_id,
+          GroupReplyStatus::Error,
+          Some(String::new()),
+          Some(Some(format!(
+            "本轮自动接力的成员调用预算已用完（共 {} 次），已停止继续扩散；直接发消息即可继续。",
+            group_delta::DEFAULT_GROUP_TURN_BUDGET
+          ))),
+          true,
+        )
+        .await;
+      return;
+    }
     let stage_hint = if hop_depth > 0 {
       Some(format!("A2A 接力第 {hop_depth} 跳"))
     } else {
@@ -27125,9 +27531,18 @@ impl SessionManager {
       let max_hops = group_delta::clamp_max_agent_hops(
         locked.store.group_chats[g_idx].max_agent_hops,
       );
+      let budget_left = budget.load(std::sync::atomic::Ordering::SeqCst);
       if let group_delta::RelayDecision::Pause { notice } =
-        group_delta::relay_decision(hop_depth as u32, max_hops)
+        group_delta::relay_decision_with_budget(hop_depth as u32, max_hops, budget_left)
       {
+        crate::diag::info(
+          "group.a2a",
+          &[
+            ("depth", (hop_depth as u32).to_string().as_str()),
+            ("decision", "pause"),
+            ("budget_left", budget_left.to_string().as_str()),
+          ],
+        );
         let already_noticed = locked.store.group_chats[g_idx]
           .messages
           .iter()
@@ -27186,12 +27601,13 @@ impl SessionManager {
           })
           .collect();
 
-        let next_targets = Self::select_a2a_relay_targets(
+        let next_targets = Self::select_a2a_relay_targets_with_fallback(
           &reply_text,
           &actual_key,
           &eligible_members,
           &active_visited,
-          2,
+          if sequential { 1 } else { 2 },
+          sequential,
         );
         if next_targets.is_empty() {
           return;
@@ -27241,6 +27657,15 @@ impl SessionManager {
         if save_store_atomic(&locked.store_path, &locked.store).is_err() {
           return;
         }
+        crate::diag::info(
+          "group.a2a",
+          &[
+            ("depth", next_hop.to_string().as_str()),
+            ("decision", "relay"),
+            ("spawn", spawned.len().to_string().as_str()),
+            ("budget_left", budget.load(std::sync::atomic::Ordering::SeqCst).to_string().as_str()),
+          ],
+        );
         let snap = Self::snapshot_from_locked(&locked);
         Some((snap, spawned, next_hop))
       }
@@ -27253,6 +27678,7 @@ impl SessionManager {
         let app_h = app.clone();
         let gid = group_id.clone();
         let uid = user_msg_id.clone();
+        let next_budget = Arc::clone(&budget);
         tauri::async_runtime::spawn(mgr.run_group_a2a_chain(
           app_h,
           gid,
@@ -27262,6 +27688,8 @@ impl SessionManager {
           relay_prompt,
           next_hop,
           next_visited,
+          next_budget,
+          sequential,
         ));
       }
     }
@@ -28867,7 +29295,7 @@ mod tests {
 
     // 第一次唤醒乙：只看到「上次唤醒后」的两条公开消息。
     let (_, user_1, _, _) = mgr
-      .build_turn_prompt_for_member(&group_id, &k2, 0, "k2-first", "m1", "请评审", None, 0)
+      .build_turn_prompt_for_member(&group_id, &k2, 0, "k2-first", "u-trigger", "请评审", None, 0)
       .await
       .unwrap();
     assert!(user_1.contains("[上次唤醒后的新消息]"), "p1={user_1}");
@@ -28875,6 +29303,21 @@ mod tests {
     assert!(user_1.contains("建议上限 2 并发"), "p1={user_1}");
     // 哈克成员的增量包不暴露其它成员的名字。
     assert!(!user_1.contains("架构-甲"), "p1={user_1}");
+    // v0.6.7：游标两段式——构建提示词时只记「下一站」，卡片 Done 时才提交。
+    {
+      let mut locked = mgr.inner.lock().await;
+      let pending = locked
+        .pending_member_cursors
+        .get(&(group_id.clone(), k2.clone()))
+        .cloned();
+      assert_eq!(pending.as_deref(), Some("m2"), "pending cursor after build");
+      let g = locked.store.group_chats.iter().find(|g| g.id == group_id).unwrap();
+      assert!(
+        g.member_cursor(&k2).is_none(),
+        "cursor must not advance before the send succeeds"
+      );
+      SessionManager::commit_pending_member_cursor(&mut locked, &group_id, &k2);
+    }
 
     {
       let mut locked = mgr.inner.lock().await;
@@ -28902,15 +29345,21 @@ mod tests {
 
     // 第二次唤醒乙：只看到新增的那一条，不再重复已经投递过的内容。
     let (_, user_2, _, _) = mgr
-      .build_turn_prompt_for_member(&group_id, &k2, 0, "k2-second", "m1", "再看一眼", None, 0)
+      .build_turn_prompt_for_member(&group_id, &k2, 0, "k2-second", "u-trigger", "再看一眼", None, 0)
       .await
       .unwrap();
     assert!(user_2.contains("新增：改用队列削峰"), "p2={user_2}");
     assert!(!user_2.contains("先定目标：控制内存"), "p2={user_2}");
 
-    // 游标停在被跳过的那张待回复卡片之前（它填上内容后还要投递一次）。
+    // 游标停在被跳过的那张待回复卡片之前（它填上内容后还要投递一次），
+    // 所以第二次构建不会再提交新游标，游标仍是 m2。
     {
-      let locked = mgr.inner.lock().await;
+      let mut locked = mgr.inner.lock().await;
+      let pending = locked
+        .pending_member_cursors
+        .get(&(group_id.clone(), k2.clone()))
+        .cloned();
+      assert!(pending.is_none(), "no pending cursor while a card is still queued");
       let g = locked.store.group_chats.iter().find(|g| g.id == group_id).unwrap();
       let cursor = g.member_cursor(&k2).expect("cursor should be recorded");
       assert_eq!(cursor.last_delivered_msg_id, "m2");
@@ -28918,7 +29367,7 @@ mod tests {
 
     // 甲自己发过的回复不会出现在甲的增量包里。
     let (_, user_k1, _, _) = mgr
-      .build_turn_prompt_for_member(&group_id, &k1, 0, "k1-first", "m1", "请评审", None, 0)
+      .build_turn_prompt_for_member(&group_id, &k1, 0, "k1-first", "u-trigger", "请评审", None, 0)
       .await
       .unwrap();
     assert!(user_k1.contains("先定目标：控制内存"), "p3={user_k1}");
@@ -28926,6 +29375,119 @@ mod tests {
     assert!(user_k1.contains("新增：改用队列削峰"), "p3={user_k1}");
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn trigger_user_message_is_not_delivered_twice() {
+    let temp_dir = std::env::temp_dir().join(format!(
+      "genjudi-dedupe-{}-{}",
+      std::process::id(),
+      now_ms()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let u1 = "00000000-0000-4000-8000-000000000401";
+    let k1 = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: u1.to_string(),
+    };
+    let mut a1 = make_test_account(ProviderId::muse(), u1, "架构-甲");
+    a1.auth_state = AuthState::Authenticated;
+    let group_id = "grp-dedupe-1".to_string();
+    let group = GroupChatRecord {
+      id: group_id.clone(),
+      name: "去重群".to_string(),
+      members: vec![k1.clone()],
+      created_at_ms: 1,
+      messages: vec![
+        cursor_msg("u1", "user", None, "我", "请把并发上限算清楚", GroupReplyStatus::Done, 1),
+        cursor_msg("a1", "assistant", Some(k1.clone()), "架构-甲", "", GroupReplyStatus::Queued, 2),
+      ],
+      shared_context: String::new(),
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      max_agent_hops: crate::group_delta::DEFAULT_MAX_AGENT_HOPS,
+      member_cursors: Vec::new(),
+      handoff_context: String::new(),
+      thread_bindings: Vec::new(),
+      orchestration: None,
+    };
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.accounts.push(a1);
+      locked.store.group_chats.push(group);
+    }
+    let (_, user_section, full, _) = mgr
+      .build_turn_prompt_for_member(&group_id, &k1, 0, "a1", "u1", "请把并发上限算清楚", None, 0)
+      .await
+      .unwrap();
+    // 问题只以 [当前问题] 出现一次，不再进增量包。
+    assert_eq!(
+      full.matches("请把并发上限算清楚").count(),
+      1,
+      "prompt={full}"
+    );
+    // 这时提示词可以只剩问题本身（没有增量、没有角色/背景），但绝不能出现两次。
+    assert!(
+      !user_section.contains("[上次唤醒后的新消息]"),
+      "user={user_section}"
+    );
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn a2a_default_send_relays_sequentially_within_budget() {
+    let k1 = AccountKey {
+      provider_id: ProviderId::api(),
+      uuid: "00000000-0000-4000-8000-0000000000a1".to_string(),
+    };
+    let k2 = AccountKey {
+      provider_id: ProviderId::api(),
+      uuid: "00000000-0000-4000-8000-0000000000a2".to_string(),
+    };
+    let k3 = AccountKey {
+      provider_id: ProviderId::api(),
+      uuid: "00000000-0000-4000-8000-0000000000a3".to_string(),
+    };
+    let members = vec![
+      (k1.clone(), "甲".to_string()),
+      (k2.clone(), "乙".to_string()),
+      (k3.clone(), "丙".to_string()),
+    ];
+    // 默认「发给全体成员」：只派第一个人，visited 为空 —— 没写 @ 也要接着交给下一个。
+    let next = SessionManager::select_a2a_relay_targets_with_fallback(
+      "我先给个方案", &k1, &members, &[], 1, true,
+    );
+    assert_eq!(next, vec![k2.clone()]);
+    // 说过话的成员不再重复派发。
+    let next2 = SessionManager::select_a2a_relay_targets_with_fallback(
+      "补充一点", &k2, &members, &[k1.clone(), k2.clone()], 1, true,
+    );
+    assert_eq!(next2, vec![k3.clone()]);
+    // 全体都说过 → 没有下一跳（接力自然结束，不会无限循环）。
+    let done = SessionManager::select_a2a_relay_targets_with_fallback(
+      "收尾", &k3, &members, &[k1.clone(), k2.clone(), k3.clone()], 1, true,
+    );
+    assert!(done.is_empty());
+    // 明确 @ 某个人时不走顺序兜底：没写 @ 就停在当前这一跳。
+    let explicit = SessionManager::select_a2a_relay_targets_with_fallback(
+      "我只回答这个问题", &k1, &members, &[], 2, false,
+    );
+    assert!(explicit.is_empty());
+    // 模型主动 @乙 时尊重它的选择（即使开启了顺序兜底）。
+    let mentioned = SessionManager::select_a2a_relay_targets_with_fallback(
+      "请乙复核 @乙", &k1, &members, &[], 1, true,
+    );
+    assert_eq!(mentioned, vec![k2.clone()]);
+    // 最坏情况：2 叉 × 3 跳也受全局 12 次预算约束。
+    let budget = std::sync::atomic::AtomicU32::new(crate::group_delta::DEFAULT_GROUP_TURN_BUDGET);
+    let mut calls = 0;
+    while crate::group_delta::consume_turn_budget(&budget) {
+      calls += 1;
+    }
+    assert!(calls <= 12, "branching must stay within the global budget, got {calls}");
   }
 
   #[tokio::test]

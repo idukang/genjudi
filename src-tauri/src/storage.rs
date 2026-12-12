@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -403,6 +403,32 @@ pub enum GroupReplyStatus {
   Done,
   NeedsAuth,
   Error,
+}
+
+impl GroupReplyStatus {
+  /// 日志里用的短代码（`grep` 友好、不含空格）。
+  pub fn code(self) -> &'static str {
+    match self {
+      GroupReplyStatus::Queued => "queued",
+      GroupReplyStatus::Sending => "sending",
+      GroupReplyStatus::Streaming => "streaming",
+      GroupReplyStatus::WaitingApproval => "waiting",
+      GroupReplyStatus::Done => "done",
+      GroupReplyStatus::NeedsAuth => "needs_auth",
+      GroupReplyStatus::Error => "error",
+    }
+  }
+}
+
+impl GroupWorkflowMode {
+  pub fn code(self) -> &'static str {
+    match self {
+      GroupWorkflowMode::Parallel => "parallel",
+      GroupWorkflowMode::A2aRelay => "a2a",
+      GroupWorkflowMode::Review => "review",
+      _ => "other",
+    }
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2080,12 +2106,14 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .and_then(|v| v.as_u64())
         .map(|n| n.clamp(1, 3) as u8)
         .unwrap_or_else(default_relay_hops);
+      // 老群没有 max_agent_hops 字段时，沿用它自己的「接力上限」而不是一刀切默认值，
+      // 避免升级静默把用户设成 2 跳的群改成 3/8 跳（v0.6.6 审计 P0-2 的第三个坑）。
       let max_agent_hops = item_obj
         .get("maxAgentHops")
         .or_else(|| item_obj.get("max_agent_hops"))
         .and_then(|v| v.as_u64())
         .map(|n| crate::group_delta::clamp_max_agent_hops(n as u32))
-        .unwrap_or_else(default_max_agent_hops);
+        .unwrap_or_else(|| crate::group_delta::clamp_max_agent_hops(max_relay_hops as u32));
 
       let mut member_cursors: Vec<GroupMemberCursor> = Vec::new();
       if let Some(cur_arr) = item_obj
@@ -2378,10 +2406,30 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
   ))
 }
 
+/// 每次成功保存前，把当前文件轮转进 `.bak` / `.bak.1` / `.bak.2`（保留三份历史）。
+fn rotate_store_backups(path: &Path) {
+  if !path.exists() {
+    return;
+  }
+  let bak = path.with_extension("json.bak");
+  let bak1 = path.with_extension("json.bak.1");
+  let bak2 = path.with_extension("json.bak.2");
+  let _ = fs::remove_file(&bak2);
+  if bak1.exists() {
+    let _ = fs::rename(&bak1, &bak2);
+  }
+  if bak.exists() {
+    let _ = fs::rename(&bak, &bak1);
+  }
+  // 复制而不是重命名：万一复制失败，原文件必须还在。
+  let _ = fs::copy(path, &bak);
+}
+
 pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), String> {
   if let Some(parent) = path.parent() {
     fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
   }
+  rotate_store_backups(path);
   let bytes = serde_json::to_vec_pretty(store).map_err(|e| format!("序列化配置失败: {e}"))?;
   let tmp_name = format!(
     ".accounts.json.tmp.{}",
@@ -2399,10 +2447,18 @@ pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), S
       .map_err(|e| format!("同步临时配置文件失败: {e}"))?;
   }
 
-  fs::rename(&tmp_path, path).map_err(|e| {
+  let result = fs::rename(&tmp_path, path).map_err(|e| {
     let _ = fs::remove_file(&tmp_path);
     format!("原子替换 accounts.json 失败: {e}")
-  })
+  });
+  match &result {
+    Ok(()) => crate::diag::info(
+      "store.save",
+      &[("ok", "1"), ("bytes", bytes.len().to_string().as_str())],
+    ),
+    Err(_) => crate::diag::error("store.save", &[("ok", "0")]),
+  }
+  result
 }
 
 /// 启动时回收上一次进程残留的「执行中」状态。
@@ -2442,19 +2498,50 @@ pub fn recover_orphan_orchestration_runs(store: &mut AccountsStoreFile) -> usize
     run.updated_at_ms = now_ms();
     recovered += 1;
   }
-  if recovered > 0 {
-    for group in store.group_chats.iter_mut() {
-      for msg in group.messages.iter_mut() {
-        if msg.role == "assistant"
-          && matches!(
-            msg.status,
-            GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
-          )
-        {
-          msg.status = GroupReplyStatus::Error;
-          if msg.error.is_none() {
-            msg.error = Some("App 被关闭，本次生成已中断，可点「重试」".to_string());
+  // v0.6.7 / P0-3：这一步不再挂在 `recovered > 0` 上。
+  // 启动时进程里不可能还有正在跑的回合，凡是还停在排队/生成中的卡片一定是上一次
+  // 被系统杀掉或崩掉留下的僵尸；不清掉它会永久占着「候场中」，还会让「交接」一直
+  // 被「有成员正在回复」拒绝（v0.6.6 审计 P0-3）。
+  for group in store.group_chats.iter_mut() {
+    for msg in group.messages.iter_mut() {
+      if msg.role == "assistant"
+        && matches!(
+          msg.status,
+          GroupReplyStatus::Queued
+            | GroupReplyStatus::Sending
+            | GroupReplyStatus::Streaming
+            | GroupReplyStatus::WaitingApproval
+        )
+      {
+        msg.status = GroupReplyStatus::Error;
+        if msg.error.is_none() {
+          msg.error = Some("上次生成已中断（App 被关闭或崩溃），可点「重试」，或点「停止」清掉这张卡".to_string());
+        }
+        if msg.duration_ms.is_none() {
+          let start = msg.started_at_ms.unwrap_or(msg.created_at_ms);
+          let now = now_ms();
+          if now >= start {
+            msg.duration_ms = Some(now - start);
           }
+        }
+      }
+    }
+    // 1:1 直聊同样处理。
+  }
+  for chat in store.cue_direct_chats.iter_mut() {
+    for msg in chat.messages.iter_mut() {
+      if msg.role == "assistant"
+        && matches!(
+          msg.status,
+          GroupReplyStatus::Queued
+            | GroupReplyStatus::Sending
+            | GroupReplyStatus::Streaming
+            | GroupReplyStatus::WaitingApproval
+        )
+      {
+        msg.status = GroupReplyStatus::Error;
+        if msg.error.is_none() {
+          msg.error = Some("上次生成已中断（App 被关闭或崩溃），可点「重试」".to_string());
         }
       }
     }
@@ -2462,64 +2549,64 @@ pub fn recover_orphan_orchestration_runs(store: &mut AccountsStoreFile) -> usize
   recovered
 }
 
-pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
+fn parse_store_text(raw: &str) -> Result<(AccountsStoreFile, bool), String> {
+  let parsed: Value = serde_json::from_str(raw).map_err(|e| format!("JSON 解析失败: {e}"))?;
+  migrate_from_value(parsed).map_err(|e| format!("结构迁移失败: {e}"))
+}
+
+fn backup_candidates(path: &Path) -> Vec<PathBuf> {
+  vec![
+    path.with_extension("json.bak"),
+    path.with_extension("json.bak.1"),
+    path.with_extension("json.bak.2"),
+  ]
+}
+
+/// 把一个读不出来的 `accounts.json` 改名保留下来，绝不静默覆盖。
+fn preserve_corrupt_file(path: &Path) -> Option<PathBuf> {
   if !path.exists() {
-    return LoadedAccountsStore {
-      store: AccountsStoreFile::default(),
-      conflicts: Vec::new(),
-      startup_notice: None,
-    };
+    return None;
   }
+  let stamp = now_ms();
+  let target = path.with_file_name(format!("accounts.json.corrupt.{stamp}"));
+  match fs::rename(path, &target) {
+    Ok(()) => Some(target),
+    Err(_) => match fs::copy(path, &target) {
+      Ok(_) => Some(target),
+      Err(_) => None,
+    },
+  }
+}
 
-  let raw = match fs::read_to_string(path) {
-    Ok(content) => content,
-    Err(err) => {
-      return LoadedAccountsStore {
-        store: AccountsStoreFile::default(),
-        conflicts: Vec::new(),
-        startup_notice: Some(format!("读取 accounts.json 失败，已回退管理页: {err}")),
-      };
-    }
-  };
-
-  let parsed: Value = match serde_json::from_str(&raw) {
-    Ok(v) => v,
-    Err(_) => {
-      return LoadedAccountsStore {
-        store: AccountsStoreFile::default(),
-        conflicts: Vec::new(),
-        startup_notice: Some("本地 accounts.json 配置损坏，已回退管理页".to_string()),
-      };
-    }
-  };
-
-  let (mut store, migrated) = match migrate_from_value(parsed) {
-    Ok(res) => res,
-    Err(reason) => {
-      return LoadedAccountsStore {
-        store: AccountsStoreFile::default(),
-        conflicts: Vec::new(),
-        startup_notice: Some(format!("解析 accounts.json 失败（{reason}），已回退管理页")),
-      };
-    }
-  };
-
+fn finish_loaded(
+  path: &Path,
+  mut store: AccountsStoreFile,
+  migrated: bool,
+  persist: bool,
+  extra_notice: Option<String>,
+) -> LoadedAccountsStore {
   let conflicts = detect_conflicts(&store.accounts);
   if !conflicts.is_empty() {
     store.last_committed = None;
     return LoadedAccountsStore {
       store,
       conflicts,
-      startup_notice: Some("检测到账号 UUID 归属冲突，已停留在管理页等待处理".to_string()),
+      startup_notice: Some(join_notices(
+        extra_notice,
+        "检测到账号 UUID 归属冲突，已停留在管理页等待处理".to_string(),
+      )),
     };
   }
 
-  if migrated {
+  if migrated || persist {
     if let Err(err) = save_store_atomic(path, &store) {
       return LoadedAccountsStore {
         store,
         conflicts: Vec::new(),
-        startup_notice: Some(format!("旧版 Muse 配置原子迁移写盘失败: {err}")),
+        startup_notice: Some(join_notices(
+          extra_notice,
+          format!("旧版配置原子迁移写盘失败: {err}"),
+        )),
       };
     }
   }
@@ -2527,7 +2614,75 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
   LoadedAccountsStore {
     store,
     conflicts: Vec::new(),
-    startup_notice: None,
+    startup_notice: extra_notice,
+  }
+}
+
+fn join_notices(head: Option<String>, tail: String) -> String {
+  match head {
+    Some(prev) if !prev.trim().is_empty() => format!("{prev}\n{tail}"),
+    _ => tail,
+  }
+}
+
+pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
+  if !path.exists() {
+    // 崩溃窗口：上一次可能正好在「旧文件改名 → 新文件写回」之间被杀。
+    for candidate in backup_candidates(path) {
+      if let Ok(raw) = fs::read_to_string(&candidate) {
+        if let Ok((store, migrated)) = parse_store_text(&raw) {
+          let notice = Some(format!(
+            "主配置文件缺失，已用自动备份「{}」恢复",
+            candidate.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+          ));
+          return finish_loaded(path, store, migrated, true, notice);
+        }
+      }
+    }
+    return LoadedAccountsStore {
+      store: AccountsStoreFile::default(),
+      conflicts: Vec::new(),
+      startup_notice: None,
+    };
+  }
+
+  let primary = fs::read_to_string(path).map_err(|e| format!("读取 accounts.json 失败: {e}"));
+  let primary = primary.and_then(|raw| parse_store_text(&raw));
+  match primary {
+    Ok((store, migrated)) => finish_loaded(path, store, migrated, false, None),
+    Err(reason) => {
+      // v0.6.7 / P0-4：先保命——把坏文件改名留档，再试自动备份，最后才回落空库。
+      let preserved = preserve_corrupt_file(path);
+      let preserved_note = preserved
+        .as_ref()
+        .map(|p| {
+          format!(
+            "原文件已保留为「{}」",
+            p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+          )
+        })
+        .unwrap_or_else(|| "原文件保留失败（可能是存储写满）".to_string());
+      for candidate in backup_candidates(path) {
+        let Ok(raw) = fs::read_to_string(&candidate) else {
+          continue;
+        };
+        let Ok((store, migrated)) = parse_store_text(&raw) else {
+          continue;
+        };
+        let notice = Some(format!(
+          "配置读取失败（{reason}），已用最近一次自动备份「{}」恢复，{preserved_note}。请到设置里导出一份备份留底。",
+          candidate.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+        ));
+        return finish_loaded(path, store, migrated, true, notice);
+      }
+      LoadedAccountsStore {
+        store: AccountsStoreFile::default(),
+        conflicts: Vec::new(),
+        startup_notice: Some(format!(
+          "配置读取失败（{reason}），自动备份也无法恢复，已进入空管理页；{preserved_note}。请不要继续添加账号，先导出该文件发给开发者。"
+        )),
+      }
+    }
   }
 }
 
@@ -3125,5 +3280,77 @@ mod tests {
     });
     let (migrated_high, _) = migrate_from_value(zoom_high).expect("migrate high zoom");
     assert_eq!(migrated_high.settings.ui_zoom_percent, 150);
+  }
+
+  #[test]
+  fn stale_cards_are_recovered_even_without_orchestration_runs() {
+    use super::{
+      recover_orphan_orchestration_runs, AccountsStoreFile, GroupChatRecord, GroupReplyStatus,
+    };
+    let mut store = AccountsStoreFile::default();
+    let group: GroupChatRecord = serde_json::from_value(json!({
+      "id": "g-plain",
+      "name": "普通群",
+      "messages": [
+        { "id": "m1", "role": "assistant", "senderName": "A", "content": "", "createdAtMs": 1, "status": "queued" },
+        { "id": "m2", "role": "assistant", "senderName": "B", "content": "", "createdAtMs": 1, "status": "streaming" },
+        { "id": "m3", "role": "assistant", "senderName": "C", "content": "", "createdAtMs": 1, "status": "waiting_approval" },
+        { "id": "m4", "role": "assistant", "senderName": "D", "content": "done", "createdAtMs": 1, "status": "done" }
+      ]
+    }))
+    .expect("group fixture");
+    store.group_chats.push(group);
+
+    // 没有任何协同 run：这一版也会回收僵尸卡片（v0.6.6 里被 `if recovered > 0` 挡住了）。
+    assert_eq!(recover_orphan_orchestration_runs(&mut store), 0);
+    let msgs = &store.group_chats[0].messages;
+    assert_eq!(msgs[0].status, GroupReplyStatus::Error);
+    assert_eq!(msgs[1].status, GroupReplyStatus::Error);
+    assert_eq!(msgs[2].status, GroupReplyStatus::Error);
+    assert_eq!(msgs[3].status, GroupReplyStatus::Done);
+    assert!(msgs[0].error.as_deref().unwrap_or_default().contains("可点「重试」"));
+  }
+
+  #[test]
+  fn corrupt_store_is_preserved_and_restored_from_backup() {
+    use super::{load_or_migrate_store, save_store_atomic, AccountsStoreFile};
+    let dir = std::env::temp_dir().join(format!(
+      "genjudi-store-recover-{}-{}",
+      std::process::id(),
+      super::now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("accounts.json");
+
+    let mut store = AccountsStoreFile::default();
+    store.accounts.push(serde_json::from_value(json!({
+      "providerId": "cue",
+      "uuid": "00000000-0000-4000-8000-00000000aa01",
+      "alias": "测试号",
+      "createdAtMs": 1,
+      "authState": "authenticated"
+    }))
+    .expect("account fixture"));
+    // 第一次保存：主文件；第二次保存：主文件更新 + .bak 留下上一版。
+    save_store_atomic(&path, &store).unwrap();
+    save_store_atomic(&path, &store).unwrap();
+    assert!(path.with_extension("json.bak").exists());
+
+    std::fs::write(&path, "{ this is not json").unwrap();
+    let loaded = load_or_migrate_store(&path);
+    let notice = loaded.startup_notice.unwrap_or_default();
+    assert!(notice.contains("自动备份"), "notice: {notice}");
+    assert_eq!(loaded.store.accounts.len(), 1, "data must survive");
+    // 坏文件必须留档，不能被静默覆盖。
+    let preserved = std::fs::read_dir(&dir)
+      .unwrap()
+      .flatten()
+      .any(|e| e.file_name().to_string_lossy().starts_with("accounts.json.corrupt."));
+    assert!(preserved, "corrupt file must be preserved");
+    // 恢复后主文件应已经写回可用内容。
+    let reborn = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(reborn.contains("测试号"), "primary must be rewritten");
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }

@@ -91,6 +91,7 @@
     "allow-delete-group-chat",
     "allow-send-group-message",
     "allow-retry-group-message",
+    "allow-cancel-group-message",
     "allow-adopt-group-message",
     "allow-start-group-orchestration",
     "allow-group-orchestration-action",
@@ -128,6 +129,12 @@
     "allow-scan-sync-qr-code",
     "allow-test-cloud-sync",
     "allow-push-cloud-sync",
-    "allow-pull-cloud-sync"
+    "allow-pull-cloud-sync",
+    "allow-diag-log-event",
+    "allow-diag-log-overview",
+    "allow-diag-log-settings",
+    "allow-diag-log-export",
+    "allow-diag-log-share",
+    "allow-diag-log-clear"
   ]
 }

@@ -77,6 +77,7 @@ const APP_COMMANDS: &[&str] = &[
   "delete_group_chat",
   "send_group_message",
   "retry_group_message",
+  "cancel_group_message",
   "adopt_group_message",
   "start_group_orchestration",
   "group_orchestration_action",
@@ -116,6 +117,12 @@ const APP_COMMANDS: &[&str] = &[
   "test_cloud_sync",
   "push_cloud_sync",
   "pull_cloud_sync",
+  "diag_log_event",
+  "diag_log_overview",
+  "diag_log_settings",
+  "diag_log_export",
+  "diag_log_share",
+  "diag_log_clear",
 ];
 
 fn main() {

@@ -76,6 +76,11 @@ class UiLanguageArgs {
 }
 
 @InvokeArg
+class LogPathArgs {
+    lateinit var path: String
+}
+
+@InvokeArg
 class SubscribeEventsArgs {
     lateinit var channel: Channel
 }
@@ -186,6 +191,126 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Volatile
     private var lastDownloadedPath: String? = null
+
+    /**
+     * 把一份诊断日志交给系统分享面板。
+     *
+     * 先复制到应用 cache 目录再用 FileProvider 授权，避免把 files 目录直接暴露给接收方；
+     * 这是审计里点名要求的「真分享」路径（WebView 的 blob: 下载在安卓上不落地）。
+     */
+    @Command
+    fun shareLog(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(LogPathArgs::class.java)
+        } catch (t: Throwable) {
+            invoke.reject(AccountSessionLanguage.text("缺少日志路径", "Missing log path"))
+            return
+        }
+        val source = File(args.path)
+        if (!source.isFile) {
+            invoke.reject(AccountSessionLanguage.text("找不到要分享的日志文件", "Log file not found"))
+            return
+        }
+        activity.runOnUiThread {
+            try {
+                val shareDir = File(activity.cacheDir, "diag-share")
+                if (!shareDir.exists()) shareDir.mkdirs()
+                val target = File(shareDir, source.name)
+                FileInputStream(source).use { input ->
+                    FileOutputStream(target).use { output -> input.copyTo(output) }
+                }
+                val uri = FileProvider.getUriForFile(
+                    activity,
+                    "${activity.packageName}.fileprovider",
+                    target,
+                )
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, "昆仑诊断日志")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val chooser = Intent.createChooser(sendIntent, AccountSessionLanguage.text("分享诊断日志", "Share diagnostic log")).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                activity.startActivity(chooser)
+                invoke.resolve(JSObject().apply {
+                    put("status", "shared")
+                    put("message", AccountSessionLanguage.text("已打开系统分享面板", "Share sheet opened"))
+                })
+            } catch (t: Throwable) {
+                invoke.reject(
+                    t.message ?: AccountSessionLanguage.text("打开分享面板失败", "Failed to open share sheet"),
+                )
+            }
+        }
+    }
+
+    /** 导出日志到系统「下载」（API 29+ 走 MediaStore，无需权限）。 */
+    @Command
+    fun saveLogToDownloads(invoke: Invoke) {
+        val args = try {
+            invoke.parseArgs(LogPathArgs::class.java)
+        } catch (t: Throwable) {
+            invoke.reject(AccountSessionLanguage.text("缺少日志路径", "Missing log path"))
+            return
+        }
+        val source = File(args.path)
+        if (!source.isFile) {
+            invoke.reject(AccountSessionLanguage.text("找不到要保存的日志文件", "Log file not found"))
+            return
+        }
+        thread(name = "save-log") {
+            try {
+                val displayName = "昆仑-" + source.name
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Downloads.DISPLAY_NAME, displayName)
+                        put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain")
+                        put(android.provider.MediaStore.Downloads.RELATIVE_PATH, "Download/昆仑")
+                        put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val resolver = activity.contentResolver
+                    val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    if (uri == null) {
+                        invoke.reject(AccountSessionLanguage.text("系统「下载」拒绝了写入", "Downloads rejected the write"))
+                        return@thread
+                    }
+                    resolver.openOutputStream(uri).use { output ->
+                        if (output == null) throw IllegalStateException("openOutputStream returned null")
+                        FileInputStream(source).use { input -> input.copyTo(output) }
+                    }
+                    values.clear()
+                    values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                    invoke.resolve(JSObject().apply {
+                        put("status", "saved")
+                        put("path", uri.toString())
+                        put("message", AccountSessionLanguage.text("已保存到 下载/昆仑/$displayName", "Saved to Download/昆仑/$displayName"))
+                    })
+                } else {
+                    val downloads = android.os.Environment.getExternalStoragePublicDirectory(
+                        android.os.Environment.DIRECTORY_DOWNLOADS,
+                    )
+                    val dir = File(downloads, "昆仑")
+                    if (!dir.exists()) dir.mkdirs()
+                    val target = File(dir, displayName)
+                    FileInputStream(source).use { input ->
+                        FileOutputStream(target).use { output -> input.copyTo(output) }
+                    }
+                    invoke.resolve(JSObject().apply {
+                        put("status", "saved")
+                        put("path", target.absolutePath)
+                        put("message", AccountSessionLanguage.text("已保存到 ${target.absolutePath}", "Saved to ${target.absolutePath}"))
+                    })
+                }
+            } catch (t: Throwable) {
+                invoke.reject(
+                    t.message ?: AccountSessionLanguage.text("保存到「下载」失败", "Failed to save into Downloads"),
+                )
+            }
+        }
+    }
 
     @Command
     fun setUiLanguage(invoke: Invoke) {

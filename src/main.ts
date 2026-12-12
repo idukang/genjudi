@@ -2,6 +2,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 import {
+  diagEvent,
+  diagImeComposing,
+  diagInstall,
+  diagNoteInvoke,
+  diagNoteRender,
+  diagSetCompositionIdleHandler,
+} from "./diag";
+import {
   API_PRESET_CATEGORY_LABELS,
   API_PROVIDER_PRESETS,
   type ApiPresetCategory,
@@ -50,6 +58,7 @@ import type {
   ExportSyncBundleResponse,
   GroupChatMessage,
   GroupChatRecord,
+  GroupReplyStatus,
   GroupMemberRole,
   GroupOrgLayer,
   GroupOrgTemplate,
@@ -1806,6 +1815,10 @@ function dismissDesktopNoticeNow(): void {
 
 function scheduleDesktopNoticeDismiss(text: string): void {
   clearDesktopNoticeTimer();
+  // 配置读取失败这类提示不能自动消失：一条 5 秒的 toast 会让人以为数据已经没了。
+  if (/配置读取失败|accounts\.json/.test(text)) {
+    return;
+  }
   const isErr = /失败|错误|异常|拒绝|无法|失效|超时|failed|error|denied|invalid|expired|timeout|forbidden/i.test(text);
   const delayMs = isErr ? 5000 : 2800;
   desktopNoticeTimer = window.setTimeout(() => {
@@ -4520,6 +4533,19 @@ async function setModal(next: ModalMode): Promise<void> {
 
 let navSwitchGen = 0;
 
+/// 带耗时统计的 invoke：只对超过 1 秒的命令记一行日志（其余不占日志预算）。
+async function diagInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+  const started = performance.now();
+  try {
+    const result = await invoke<T>(cmd, args);
+    diagNoteInvoke(cmd, performance.now() - started, true);
+    return result;
+  } catch (err) {
+    diagNoteInvoke(cmd, performance.now() - started, false);
+    throw err;
+  }
+}
+
 async function callCommand(
   cmd: string,
   args: Record<string, unknown> = {},
@@ -4540,7 +4566,7 @@ async function callCommand(
       restoreScrollPosition();
     }
     try {
-      const nextSnap = await invoke<ManagerSnapshot>(cmd, args);
+      const nextSnap = await diagInvoke<ManagerSnapshot>(cmd, args);
       if (myGen !== navSwitchGen) return true;
       snapshot = nextSnap;
       syncViewModeFromSnapshot(snapshot);
@@ -4561,7 +4587,7 @@ async function callCommand(
   if (isGroupSendCmd) {
     saveScrollPosition();
     try {
-      snapshot = await invoke<ManagerSnapshot>(cmd, args);
+      snapshot = await diagInvoke<ManagerSnapshot>(cmd, args);
       syncViewModeFromSnapshot(snapshot);
       return true;
     } catch (err) {
@@ -4586,7 +4612,7 @@ async function callCommand(
     restoreScrollPosition();
   }
   try {
-    snapshot = await invoke<ManagerSnapshot>(cmd, args);
+    snapshot = await diagInvoke<ManagerSnapshot>(cmd, args);
     syncViewModeFromSnapshot(snapshot);
     return true;
   } catch (err) {
@@ -4621,6 +4647,182 @@ async function callCommand(
     render();
     restoreScrollPosition();
   }
+}
+
+// ---------------------------------------------------------------------------
+// 设置 → 诊断日志面板
+// ---------------------------------------------------------------------------
+
+interface DiagStatsPayload {
+  enabled: boolean;
+  level: string;
+  dir: string;
+  files: number;
+  bytes: number;
+  totalBudgetBytes: number;
+  segmentBudgetBytes: number;
+  oldestMs: number | null;
+  newestMs: number | null;
+  retentionHours: number;
+  dropped: number;
+  rejectedFields: number;
+  redactedLines: number;
+  written: number;
+  crashSuspect: boolean;
+  writerError: string | null;
+}
+
+let lastDiagRefresh = 0;
+let diagRecentText = "";
+
+function formatDiagBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0 MB";
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatDiagStamp(ms: number | null): string {
+  if (!ms) return "—";
+  const d = new Date(ms);
+  const pad = (v: number) => String(v).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function setDiagActionStatus(text: string, isError = false): void {
+  const el = document.getElementById("diag-action-status");
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle("error-hint", isError);
+}
+
+async function refreshDiagPanel(force = false): Promise<void> {
+  const recentEl = document.getElementById("diag-recent");
+  if (!recentEl) return;
+  if (!force && Date.now() - lastDiagRefresh < 1200) return;
+  lastDiagRefresh = Date.now();
+  try {
+    const data = await invoke<{ stats: DiagStatsPayload; recent: string }>(
+      "diag_log_overview",
+      { recentLines: 200 }
+    );
+    const stats = data.stats;
+    diagRecentText = data.recent || "";
+    recentEl.textContent = diagRecentText || "（还没有日志）";
+    recentEl.scrollTop = recentEl.scrollHeight;
+    const lineEl = document.getElementById("diag-status-line");
+    if (lineEl) {
+      lineEl.textContent =
+        `保留 ${stats.retentionHours} 小时 · 已用 ${formatDiagBytes(stats.bytes)} / ${formatDiagBytes(stats.totalBudgetBytes)}` +
+        ` · 最旧 ${formatDiagStamp(stats.oldestMs)}` +
+        ` · 上次异常退出：${stats.crashSuspect ? "是" : "否"}` +
+        (stats.dropped > 0 ? ` · 洪峰丢弃 ${stats.dropped} 条` : "") +
+        (stats.redactedLines > 0 ? ` · 整行脱敏 ${stats.redactedLines}` : "");
+    }
+    const enabledEl = document.getElementById("diag-enabled-checkbox") as HTMLInputElement | null;
+    if (enabledEl) enabledEl.checked = stats.enabled;
+    const levelEl = document.getElementById("diag-level-select") as HTMLSelectElement | null;
+    if (levelEl) levelEl.value = stats.level === "debug" ? "debug" : "info";
+  } catch (err) {
+    setDiagActionStatus(`读取诊断日志失败：${String(err)}`, true);
+  }
+}
+
+async function copyDiagText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand("copy");
+      area.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function bindDiagPanel(): void {
+  const recentEl = document.getElementById("diag-recent");
+  if (!recentEl) return;
+  void refreshDiagPanel();
+
+  document.getElementById("diag-enabled-checkbox")?.addEventListener("change", async (ev) => {
+    const enabled = (ev.target as HTMLInputElement).checked;
+    try {
+      await invoke("diag_log_settings", { enabled });
+      await refreshDiagPanel(true);
+      setDiagActionStatus(enabled ? "诊断日志已开启" : "诊断日志已关闭");
+    } catch (err) {
+      setDiagActionStatus(`切换失败：${String(err)}`, true);
+    }
+  });
+
+  document.getElementById("diag-level-select")?.addEventListener("change", async (ev) => {
+    const level = (ev.target as HTMLSelectElement).value;
+    try {
+      await invoke("diag_log_settings", { level });
+      await refreshDiagPanel(true);
+      setDiagActionStatus(
+        level === "debug" ? "已切到详细模式，30 分钟后自动回到标准" : "已切回标准级别"
+      );
+    } catch (err) {
+      setDiagActionStatus(`切换级别失败：${String(err)}`, true);
+    }
+  });
+
+  document.getElementById("diag-copy-btn")?.addEventListener("click", async () => {
+    if (!diagRecentText) await refreshDiagPanel(true);
+    const text = diagRecentText;
+    const ok = await copyDiagText(text);
+    setDiagActionStatus(
+      ok ? `已复制 ${text.split("\n").filter(Boolean).length} 行` : "复制失败，请改用「导出 72 小时」",
+      !ok
+    );
+  });
+
+  document.getElementById("diag-export-btn")?.addEventListener("click", async () => {
+    try {
+      const info = await invoke<{ path: string; downloadPath?: string | null; lines: number; bytes: number }>(
+        "diag_log_export"
+      );
+      setDiagActionStatus(
+        info.downloadPath
+          ? `已导出 ${info.lines} 行：${info.downloadPath}`
+          : `已导出 ${info.lines} 行（${formatDiagBytes(info.bytes)}）：${info.path}`
+      );
+      await refreshDiagPanel(true);
+    } catch (err) {
+      setDiagActionStatus(`导出失败：${String(err)}`, true);
+    }
+  });
+
+  document.getElementById("diag-share-btn")?.addEventListener("click", async () => {
+    try {
+      const info = await invoke<{ path: string; lines: number }>("diag_log_export");
+      const message = await invoke<string>("diag_log_share", { path: info.path });
+      setDiagActionStatus(message);
+    } catch (err) {
+      setDiagActionStatus(`分享失败：${String(err)}`, true);
+    }
+  });
+
+  document.getElementById("diag-clear-btn")?.addEventListener("click", async () => {
+    try {
+      await invoke("diag_log_clear");
+      diagRecentText = "";
+      await refreshDiagPanel(true);
+      setDiagActionStatus("已清理本机诊断日志");
+    } catch (err) {
+      setDiagActionStatus(`清理失败：${String(err)}`, true);
+    }
+  });
 }
 
 function currentProvider(state: ManagerSnapshot): ProviderInfo {
@@ -5692,6 +5894,32 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <textarea id="backup-text" class="modal-input backup-textarea" rows="6" spellcheck="false" placeholder="点「导出配置备份」后在此显示 JSON；导入时也可把备份 JSON 粘贴到这里">${escapeHtml(backupDraft)}</textarea>
             <div id="backup-status" class="modal-hint backup-status${backupStatus.error ? " error" : backupStatus.text ? " ok" : ""}">${escapeHtml(backupStatus.text)}</div>
             <div class="modal-hint">导入按 id 合并：自定义服务与 API 成员覆盖同名项（空 API Key 保留本机值）；群聊保留本机历史消息；SHA-256 校验不匹配会被拒绝。</div>
+          </div>
+          <div class="setting-field diag-field">
+            <div class="setting-field-head">
+              <span class="modal-desc">${tHtml("诊断日志（保留 72 小时 · 只存本机）")}</span>
+              <span id="diag-status-line" class="modal-hint diag-status-line">…</span>
+            </div>
+            <label class="setting-row" for="diag-enabled-checkbox">
+              <span class="setting-label">${tHtml("开启诊断日志")}</span>
+              <input id="diag-enabled-checkbox" class="setting-checkbox" type="checkbox" checked />
+            </label>
+            <label class="setting-row" for="diag-level-select">
+              <span class="setting-label">${tHtml("记录级别")}</span>
+              <select id="diag-level-select" class="modal-input setting-select">
+                <option value="info">${tHtml("标准（推荐）")}</option>
+                <option value="debug">${tHtml("详细（30 分钟后自动关闭）")}</option>
+              </select>
+            </label>
+            <pre id="diag-recent" class="diag-recent">${tHtml("正在读取…")}</pre>
+            <div class="backup-actions">
+              <button id="diag-copy-btn" class="btn" type="button">${tHtml("复制最近 200 行")}</button>
+              <button id="diag-export-btn" class="btn" type="button">${tHtml("导出 72 小时")}</button>
+              <button id="diag-share-btn" class="btn" type="button">${tHtml("分享…")}</button>
+              <button id="diag-clear-btn" class="btn" type="button">${tHtml("立即清理")}</button>
+            </div>
+            <div id="diag-action-status" class="modal-hint diag-action-status"></div>
+            <div class="modal-hint">${tHtml("日志只保存在本机，不会上传；写盘前已脱敏（不含对话正文、Cookie、Token、邮箱、手机号与本地路径）。")}</div>
           </div>
           ${supportsProxy ? `
           <div class="setting-field">
@@ -10029,6 +10257,26 @@ function renderMobileGroupCapabilityBanner(state: ManagerSnapshot, group: GroupC
   `;
 }
 
+/// 状态徽章：完整渲染与流式 patch 共用一份，避免两处文案漂移。
+function renderGroupStatusPill(status: GroupReplyStatus | string): string {
+  switch (status) {
+    case "queued":
+      return `<span class="group-status-pill queued">${tHtml("候场中")}</span>`;
+    case "sending":
+      return `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`;
+    case "streaming":
+      return `<span class="group-status-pill streaming">${tHtml("输入中…")}</span>`;
+    case "waiting_approval":
+      return `<span class="group-status-pill sending">${tHtml("等待授权…")}</span>`;
+    case "needs_auth":
+      return `<span class="group-status-pill warn">${tHtml("需重新登录")}</span>`;
+    case "error":
+      return `<span class="group-status-pill err">${tHtml("发送受阻")}</span>`;
+    default:
+      return "";
+  }
+}
+
 function renderGroupRightStage(state: ManagerSnapshot): string {
   const activeGroup = state.activeGroupId
     ? state.groupChats.find((g) => g.id === state.activeGroupId)
@@ -10227,18 +10475,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 ? `data-open-ext-agent-id="${escapeHtml(senderKey.uuid)}"`
                 : `data-jump-provider="${escapeHtml(senderKey.providerId)}" data-jump-uuid="${escapeHtml(senderKey.uuid)}"`
               : "";
-            const statusPill =
-              msg.status === "queued"
-                ? `<span class="group-status-pill queued">${tHtml("候场中")}</span>`
-                : msg.status === "sending"
-                  ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
-                  : msg.status === "streaming"
-                    ? `<span class="group-status-pill streaming">${tHtml("输入中…")}</span>`
-                    : msg.status === "needs_auth"
-                      ? `<span class="group-status-pill warn">${tHtml("需重新登录")}</span>`
-                      : msg.status === "error"
-                        ? `<span class="group-status-pill err">${tHtml("发送受阻")}</span>`
-                        : "";
+            const statusPill = renderGroupStatusPill(msg.status);
             const stagePill = msg.stageLabel
               ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
               : "";
@@ -10339,7 +10576,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     ${stagePill}
                     ${msg.adopted ? `<span class="group-adopted-pill">${tHtml("已采纳")}</span>` : ""}
                     ${msg.durationMs ? `<span class="group-duration-pill">${escapeHtml(formatDurationMs(msg.durationMs))}</span>` : ""}
-                    ${statusPill}
+                    <span class="group-status-slot" data-status-slot>${statusPill}</span>
+                    ${inFlight ? `<button class="mini-btn group-stop-btn" data-cancel-msg-id="${escapeHtml(msg.id)}" type="button" title="${tHtml("停止这次生成")}">${tHtml("停止")}</button>` : ""}
                   </div>
                   <div class="group-bubble assistant ${msg.status === "needs_auth" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
                     ${bodyContent}
@@ -10672,9 +10910,44 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   `;
 }
 
+let renderScheduled = false;
+let renderPendingWhileComposing = false;
+let renderInProgress = false;
+
+/// v0.6.7 / P0-1：把同一帧内的多次 render 合并成一次。
+function scheduleRender(): void {
+  if (renderScheduled) return;
+  renderScheduled = true;
+  requestAnimationFrame(() => {
+    renderScheduled = false;
+    render();
+  });
+}
+
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  // 正在用输入法组词时绝不重建 DOM：重建会打断候选词，中文根本打不进去。
+  // 先把状态记下来，等 compositionend 再补一次渲染。
+  if (diagImeComposing()) {
+    renderPendingWhileComposing = true;
+    return;
+  }
+  if (renderInProgress) return;
+  renderInProgress = true;
+  const renderStart = performance.now();
+  const messageCount = snapshot.groupChats.reduce((n, g) => n + g.messages.length, 0);
+  try {
+    renderBody(root, messageCount);
+  } finally {
+    renderInProgress = false;
+  }
+  diagNoteRender(performance.now() - renderStart, messageCount);
+}
+
+function renderBody(root: HTMLElement, messageCount: number): void {
+  void messageCount;
+  if (!snapshot) return;
   saveChatMessageScrollPositions();
 
   const focusedInput = document.activeElement;
@@ -10840,6 +11113,136 @@ function render(): void {
   } else if (activeQuotaHoverKey) {
     hideQuotaHoverPopover();
   }
+}
+
+// ---------------------------------------------------------------------------
+// 流式增量 patch（v0.6.7 / P0-1）
+//
+// 后端流式阶段每 125 ms 最多发一条 patch，只带这一张卡的内容与状态；
+// 这里只改那一个 DOM 节点，不重建整棵树，也不碰输入框。
+// ---------------------------------------------------------------------------
+
+interface GroupMsgPatchPayload {
+  groupId: string;
+  msgId: string;
+  status: GroupReplyStatus;
+  content?: string | null;
+  contentLen?: number;
+  error?: string | null;
+  durationMs?: number | null;
+  startedAtMs?: number | null;
+  sender?: string | null;
+}
+
+interface DirectMsgPatchPayload {
+  providerId: ProviderId;
+  accountUuid: string;
+  msgId: string;
+  status: GroupReplyStatus;
+  content?: string | null;
+  contentLen?: number;
+  stageLabel?: string | null;
+  error?: string | null;
+}
+
+function activeGroupMemberAliases(state: ManagerSnapshot, group: GroupChatRecord): string[] {
+  return group.members.flatMap((key) => {
+    const meta = resolveMemberMeta(state, key);
+    const tag = memberProviderTag(key.providerId);
+    return [`${meta.alias}(${tag})`, `${tag}:${meta.alias}`, meta.alias];
+  });
+}
+
+function chatScrollAtBottom(node: HTMLElement): HTMLElement | null {
+  const scroller = node.closest<HTMLElement>(".group-messages");
+  if (!scroller) return null;
+  const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 96;
+  return atBottom ? scroller : null;
+}
+
+function paintGroupMessageNode(node: HTMLElement, msg: GroupChatMessage, aliases: string[]): void {
+  const slot = node.querySelector<HTMLElement>("[data-status-slot]");
+  if (slot) slot.innerHTML = renderGroupStatusPill(msg.status);
+  const bubble = node.querySelector<HTMLElement>(".group-bubble.assistant");
+  if (!bubble) return;
+  const text = msg.content.trim();
+  let textNode = node.querySelector<HTMLElement>(".group-msg-text.md-rendered");
+  if (text) {
+    if (!textNode) {
+      textNode = document.createElement("div");
+      textNode.className = "group-msg-text md-rendered";
+      bubble.insertBefore(textNode, bubble.firstChild);
+    }
+    textNode.innerHTML = renderMessageTextWithMentions(msg.content, aliases);
+    node.querySelector(".group-msg-pending")?.remove();
+  } else if (textNode) {
+    textNode.remove();
+  }
+  bubble.classList.toggle("needs-auth", msg.status === "needs_auth");
+  bubble.classList.toggle("has-error", msg.status === "error");
+}
+
+function applyGroupMsgPatch(patch: GroupMsgPatchPayload): void {
+  if (!snapshot) return;
+  const group = snapshot.groupChats.find((g) => g.id === patch.groupId);
+  if (!group) return;
+  const msg = group.messages.find((m) => m.id === patch.msgId);
+  if (!msg) return;
+  if (patch.content !== null && patch.content !== undefined) msg.content = patch.content;
+  msg.status = patch.status;
+  if (patch.error !== undefined) msg.error = patch.error;
+  if (patch.durationMs !== null && patch.durationMs !== undefined) msg.durationMs = patch.durationMs;
+  if (!snapshot.activeGroupId || snapshot.activeGroupId !== patch.groupId) return;
+  const node = document.querySelector<HTMLElement>(
+    `[data-msg-id="${CSS.escape(patch.msgId)}"]`
+  );
+  if (!node) {
+    scheduleRender();
+    return;
+  }
+  const keepBottom = chatScrollAtBottom(node);
+  paintGroupMessageNode(node, msg, activeGroupMemberAliases(snapshot, group));
+  if (keepBottom) keepBottom.scrollTop = keepBottom.scrollHeight;
+}
+
+function applyDirectMsgPatch(patch: DirectMsgPatchPayload): void {
+  if (!snapshot) return;
+  if (
+    !snapshot.activeAccount ||
+    snapshot.activeAccount.providerId !== patch.providerId ||
+    snapshot.activeAccount.uuid !== patch.accountUuid
+  ) {
+    return;
+  }
+  const chat = (snapshot.cueDirectChats ?? []).find(
+    (c) =>
+      (c.providerId ?? "cue") === patch.providerId && c.accountUuid === patch.accountUuid
+  );
+  const msg = chat?.messages.find((m) => m.id === patch.msgId);
+  if (!msg) return;
+  if (patch.content !== null && patch.content !== undefined) msg.content = patch.content;
+  msg.status = patch.status;
+  if (patch.stageLabel !== undefined) msg.stageLabel = patch.stageLabel;
+  if (patch.error !== undefined) msg.error = patch.error;
+  // 直聊气泡节点同样按 msg id 定位；找不到就退回整页渲染（少见）。
+  const node = document.querySelector<HTMLElement>(
+    `[data-direct-msg-id="${CSS.escape(patch.msgId)}"], [data-msg-id="${CSS.escape(patch.msgId)}"]`
+  );
+  if (!node) {
+    scheduleRender();
+    return;
+  }
+  const keepBottom = chatScrollAtBottom(node);
+  const slot = node.querySelector<HTMLElement>("[data-status-slot]");
+  if (slot) slot.innerHTML = renderGroupStatusPill(msg.status);
+  const textNode = node.querySelector<HTMLElement>(".group-msg-text.md-rendered");
+  if (textNode) {
+    // 1:1 直聊里没有成员别名，不需要 @ 高亮。
+    textNode.innerHTML = renderMessageTextWithMentions(msg.content, []);
+  } else if (msg.content.trim()) {
+    scheduleRender();
+  }
+  if (keepBottom) keepBottom.scrollTop = keepBottom.scrollHeight;
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
@@ -12104,6 +12507,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-cancel-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!state.activeGroupId) return;
+      const msgId = btn.dataset.cancelMsgId;
+      if (!msgId) return;
+      btn.disabled = true;
+      await callCommand("cancel_group_message", {
+        groupId: state.activeGroupId,
+        msgId,
+      });
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-retry-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       if (modal.kind !== "none" || !state.activeGroupId) return;
@@ -12134,6 +12550,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
   });
+
+  bindDiagPanel();
 
   document.querySelector("#group-edit-members-btn")?.addEventListener("click", async () => {
     const activeGroup = state.activeGroupId
@@ -17401,7 +17819,33 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
   });
 }
 
+/// 启动失败（后端命令抛错 / 白屏）时的兜底页：至少让人看见原因，而不是一片空白。
+function renderBootFailure(message: string): void {
+  const root = document.querySelector<HTMLElement>("#app");
+  if (!root) return;
+  root.innerHTML = `
+    <div class="boot-failure">
+      <div class="boot-failure-card">
+        <div class="boot-failure-title">${tHtml("昆仑启动失败")}</div>
+        <div class="boot-failure-body">${escapeHtml(message)}</div>
+        <div class="boot-failure-hint">${tHtml("诊断日志已记录这次失败（只在本机）。可以重试，或到「设置 → 诊断日志」复制最近日志发给开发者。")}</div>
+        <button id="boot-failure-retry" class="btn primary" type="button">${tHtml("重试")}</button>
+      </div>
+    </div>
+  `;
+  document.getElementById("boot-failure-retry")?.addEventListener("click", () => {
+    window.location.reload();
+  });
+}
+
 async function bootstrap(): Promise<void> {
+  diagInstall();
+  diagSetCompositionIdleHandler(() => {
+    if (!renderPendingWhileComposing) return;
+    renderPendingWhileComposing = false;
+    render();
+  });
+  diagEvent("info", "boot.start", { platform: navigator.platform ?? "web" });
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
     const nextSnapshot = event.payload;
@@ -17427,6 +17871,23 @@ async function bootstrap(): Promise<void> {
     }
     render();
     restoreScrollPosition();
+  });
+
+  // 流式增量：只更新那一张卡（v0.6.7 / P0-1）。
+  await listen<GroupMsgPatchPayload>("group-msg-patch", (event) => {
+    try {
+      applyGroupMsgPatch(event.payload);
+    } catch (err) {
+      diagEvent("error", "ui.error", { msg: String(err), src: "group-msg-patch" });
+    }
+  });
+
+  await listen<DirectMsgPatchPayload>("direct-msg-patch", (event) => {
+    try {
+      applyDirectMsgPatch(event.payload);
+    } catch (err) {
+      diagEvent("error", "ui.error", { msg: String(err), src: "direct-msg-patch" });
+    }
   });
 
   await listen<DownloadNoticeEvent>("download-event", (event) => {
@@ -17694,7 +18155,13 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+  try {
+    snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+  } catch (err) {
+    diagEvent("error", "ui.error", { msg: String(err), src: "bootstrap.get_manager_state" });
+    renderBootFailure(String(err));
+    return;
+  }
   document.documentElement.dataset.platform = snapshot.platform;
   syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
 

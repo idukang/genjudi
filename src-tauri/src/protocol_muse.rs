@@ -1135,11 +1135,11 @@ impl MuseNoiseConn {
     {
       Ok((status, val)) if (200..300).contains(&status) => val,
       Ok((status, val)) => {
-        eprintln!("[muse-approval] GET /approvals HTTP {}: {}", status, val);
+        crate::diag_trace!("[muse-approval] GET /approvals HTTP {}: {}", status, val);
         return None;
       }
       Err(err) => {
-        eprintln!("[muse-approval] GET /approvals err: {}", err);
+        crate::diag_trace!("[muse-approval] GET /approvals err: {}", err);
         return None;
       }
     };
@@ -1923,7 +1923,7 @@ async fn process_muse_event_line(
             });
           }
         }
-        eprintln!("[muse-event] ignored non-pending event: {}", ev_name);
+        crate::diag_trace!("[muse-event] ignored non-pending event: {}", ev_name);
       }
       None
     }

@@ -11568,3 +11568,69 @@ body.wx-col-resizing * {
   font-size: 18px;
   color: var(--text-sub);
 }
+
+/* 诊断日志（v0.6.7）：设置面板里的最近日志预览与操作状态 */
+.diag-field .diag-status-line {
+  font-size: 11.5px;
+  color: var(--text-sub);
+  text-align: right;
+  line-height: 1.4;
+}
+.diag-recent {
+  margin: 8px 0 10px;
+  padding: 10px 12px;
+  max-height: 168px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--list-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text-main);
+}
+.diag-action-status {
+  min-height: 16px;
+}
+.group-stop-btn {
+  margin-left: 6px;
+  padding: 1px 8px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.boot-failure {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  padding: 24px;
+  background: var(--app-bg, #111);
+}
+.boot-failure-card {
+  max-width: 460px;
+  width: 100%;
+  padding: 22px 24px;
+  border-radius: 16px;
+  border: 1px solid var(--border, #333);
+  background: var(--list-bg, #1b1b1b);
+  color: var(--text-main, #eee);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.boot-failure-title {
+  font-size: 16px;
+  font-weight: 700;
+}
+.boot-failure-body {
+  font-size: 13px;
+  word-break: break-word;
+  color: var(--text-main, #eee);
+}
+.boot-failure-hint {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-sub, #aaa);
+}

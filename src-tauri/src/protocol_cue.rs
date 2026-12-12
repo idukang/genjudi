@@ -288,6 +288,7 @@ async fn cue_rpc_post(
   body: Value,
 ) -> ProtocolOutcome<Value> {
   let url = format!("{CUE_API_ORIGIN}/{service_method}");
+  let started = std::time::Instant::now();
   let resp = match client
     .post(&url)
     .headers(cue_rpc_headers(cookie_header, token))
@@ -296,10 +297,30 @@ async fn cue_rpc_post(
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Cue RPC 请求失败: {e}")),
+    Err(e) => {
+      crate::diag::warn(
+        "proto.cue.http",
+        &[
+          ("req", "POST"),
+          ("path", service_method),
+          ("status", "0"),
+          ("dur_ms", started.elapsed().as_millis().to_string().as_str()),
+        ],
+      );
+      return ProtocolOutcome::FallbackWebView(format!("Cue RPC 请求失败: {e}"));
+    }
   };
 
   let status = resp.status();
+  crate::diag::info(
+    "proto.cue.http",
+    &[
+      ("req", "POST"),
+      ("path", service_method),
+      ("status", status.as_u16().to_string().as_str()),
+      ("dur_ms", started.elapsed().as_millis().to_string().as_str()),
+    ],
+  );
   let text = resp.text().await.unwrap_or_default();
   if status.as_u16() == 401 || status.as_u16() == 403 {
     return ProtocolOutcome::NeedsAuth(format!("Cue 登录已失效 (HTTP {})", status.as_u16()));
@@ -418,12 +439,12 @@ pub async fn check_session(
     None
   };
   if trace {
-    eprintln!("[cue-trace] UserInfo={data}");
+    crate::diag_trace!("[cue-trace] UserInfo={data}");
     if let Some(ref cv) = credits_val {
-      eprintln!("[cue-trace] GetAvailableCredits={cv}");
+      crate::diag_trace!("[cue-trace] GetAvailableCredits={cv}");
     }
     if let Some(ref fq) = free_quota_val {
-      eprintln!("[cue-trace] GetFreeQuota={fq}");
+      crate::diag_trace!("[cue-trace] GetFreeQuota={fq}");
     }
   }
 
@@ -1528,12 +1549,12 @@ pub async fn send_and_stream_reply_with_meta(
     }
     Err(SessionViewError::NeedsAuth(m)) => return ProtocolOutcome::NeedsAuth(m),
     Err(SessionViewError::Other(e)) => {
-      eprintln!("[cue-ws] pre-send snapshot failed: {e}");
+      crate::diag_trace!("[cue-ws] pre-send snapshot failed: {e}");
     }
   }
   let trace = std::env::var("MAAM_CUE_TRACE").as_deref() == Ok("1");
   if trace {
-    eprintln!(
+    crate::diag_trace!(
       "[cue-trace] session_uid={} thread_url={} token_len={}",
       session_uid,
       thread_url,
@@ -1589,7 +1610,7 @@ pub async fn send_and_stream_reply_with_meta(
   acc.known_ids = known_ids.clone();
   let reply_floor_ms = acc.fresh_floor_ms();
   if trace {
-    eprintln!(
+    crate::diag_trace!(
       "[cue-trace] reply floor={} snapshot_ok={} pre_send_max_ts={} sent_at_ms={}",
       reply_floor_ms, snapshot_ok, pre_send_max_ts, sent_at_ms
     );
@@ -1621,7 +1642,7 @@ pub async fn send_and_stream_reply_with_meta(
   .await;
   let mut polled_reply: Option<CueRemoteMessage> = driven.polled_reply;
   if params.trace {
-    eprintln!(
+    crate::diag_trace!(
       "[cue-ws] drive loop done: polls={} idle_timeout={} total_timeout={} polled={} ws_text_len={}",
       driven.poll_count,
       driven.idle_timed_out,
@@ -1669,7 +1690,7 @@ pub async fn send_and_stream_reply_with_meta(
     if let Some(err) = acc.error_msg {
       return ProtocolOutcome::FallbackWebView(err);
     }
-    eprintln!(
+    crate::diag_trace!(
       "[cue-ws] empty reply for session={} user_acked={} seen_running={} settled={} adhoc_ack={}",
       session_uid, acc.user_msg_acked, acc.seen_running, acc.settled, acc.adhoc_ack
     );
@@ -1872,7 +1893,7 @@ where
             last_emitted = found.content.clone();
           }
           if stable {
-            eprintln!(
+            crate::diag_trace!(
               "[cue-ws] http reconcile picked reply id={} len={} polls={}",
               found.id, len, out.poll_count
             );
@@ -1880,14 +1901,14 @@ where
             break;
           }
         } else if params.trace {
-          eprintln!("[cue-ws] http reconcile: no new reply yet (polls={})", out.poll_count);
+          crate::diag_trace!("[cue-ws] http reconcile: no new reply yet (polls={})", out.poll_count);
         }
       }
       frame = ws.next() => {
         match frame {
           Some(Ok(Message::Text(t))) => {
             if params.trace {
-              eprintln!("[cue-trace] ws-in: {}", &t[..t.len().min(500)]);
+              crate::diag_trace!("[cue-trace] ws-in: {}", &t[..t.len().min(500)]);
             }
             if t == "2" {
               // Engine.IO 心跳：必须回 "3"，但绝不能当成活动，否则 90 秒兼底永远不触发。
@@ -1932,7 +1953,7 @@ where
           Some(Ok(_)) => {}
           Some(Err(e)) => {
             if params.trace {
-              eprintln!("[cue-ws] ws read error: {e}");
+              crate::diag_trace!("[cue-ws] ws read error: {e}");
             }
             break;
           }
@@ -2102,6 +2123,7 @@ async fn get_session_view(
     let url = format!(
       "{CUE_API_ORIGIN}/api/chat/getSessionView?sessionId={session_uid}&type=private{suffix}"
     );
+    let started = std::time::Instant::now();
     let resp = match client
       .get(&url)
       .headers(cue_rpc_headers(cookie_header, token))
@@ -2110,11 +2132,29 @@ async fn get_session_view(
     {
       Ok(r) => r,
       Err(e) => {
+        crate::diag::warn(
+          "proto.cue.http",
+          &[
+            ("req", "GET"),
+            ("path", "getSessionView"),
+            ("status", "0"),
+            ("dur_ms", started.elapsed().as_millis().to_string().as_str()),
+          ],
+        );
         last_err = Some(format!("Cue 会话拉取失败: {e}"));
         continue;
       }
     };
     let status = resp.status();
+    crate::diag::debug(
+      "proto.cue.http",
+      &[
+        ("req", "GET"),
+        ("path", "getSessionView"),
+        ("status", status.as_u16().to_string().as_str()),
+        ("dur_ms", started.elapsed().as_millis().to_string().as_str()),
+      ],
+    );
     if status.as_u16() == 401 || status.as_u16() == 403 {
       return Err(SessionViewError::NeedsAuth(format!(
         "Cue 登录已失效 (HTTP {})",

@@ -1,5 +1,6 @@
 mod config_bundle;
 mod cue_callback;
+mod diag;
 mod group_delta;
 mod group_orchestration;
 mod group_transport;
@@ -38,6 +39,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 use updater::{InstallUpdateOutcome, InstallUpdateRequest, UpdateCheckResult};
+
+/// 明文 `eprintln!` 的替身。
+///
+/// release 构建不再把任何东西打到 Android logcat（审计 P1-10：logcat 会被
+/// `adb bugreport`、厂商「用户体验计划」等带走）；内容只进本机脱敏诊断日志的
+/// Debug 级（默认关闭、30 分钟自动关），debug 构建才同时打到控制台。
+#[macro_export]
+macro_rules! diag_trace {
+  ($($arg:tt)*) => {{
+    let __diag_line = format!($($arg)*);
+    $crate::diag::debug("trace", &[("msg", __diag_line.as_str())]);
+    #[cfg(debug_assertions)]
+    {
+      eprintln!("{}", __diag_line);
+    }
+  }};
+}
 
 #[cfg(desktop)]
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -1409,6 +1427,16 @@ async fn delete_group_chat(
 }
 
 #[tauri::command]
+async fn cancel_group_message(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  group_id: String,
+  msg_id: String,
+) -> Result<ManagerSnapshot, String> {
+  mgr.cancel_group_message(&app, &group_id, &msg_id).await
+}
+
+#[tauri::command]
 async fn send_group_message(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1864,6 +1892,137 @@ async fn window_control(
   Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// 诊断日志（72 小时 / 仅本机 / 写盘前脱敏）
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn diag_log_event(
+  level: String,
+  module: String,
+  fields: Option<serde_json::Value>,
+) -> Result<(), String> {
+  let mut pairs: Vec<(String, String)> = Vec::new();
+  if let Some(serde_json::Value::Object(map)) = fields {
+    for (key, value) in map.into_iter() {
+      let rendered = match value {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => if b { "1" } else { "0" }.to_string(),
+        serde_json::Value::Null => continue,
+        _ => continue,
+      };
+      pairs.push((key, rendered));
+    }
+  }
+  diag::log_from_frontend(&level, &module, &pairs);
+  Ok(())
+}
+
+#[tauri::command]
+async fn diag_log_overview(recent_lines: Option<usize>) -> Result<serde_json::Value, String> {
+  let take = recent_lines.unwrap_or(200).clamp(1, 400);
+  let stats = diag::stats();
+  Ok(serde_json::json!({
+    "stats": stats,
+    "recent": diag::recent_text(take),
+    "recentRequested": take,
+  }))
+}
+
+#[tauri::command]
+async fn diag_log_settings(
+  enabled: Option<bool>,
+  level: Option<String>,
+) -> Result<diag::DiagStats, String> {
+  if let Some(next) = enabled {
+    diag::set_enabled(next);
+  }
+  if let Some(raw) = level.as_deref() {
+    diag::set_level(diag::Level::parse(raw));
+  }
+  Ok(diag::stats())
+}
+
+#[tauri::command]
+async fn diag_log_export(app: AppHandle) -> Result<diag::ExportInfo, String> {
+  let mut info = diag::export_72h()?;
+  #[cfg(desktop)]
+  {
+    if let Ok(download_dir) = app.path().download_dir() {
+      let target = download_dir.join("昆仑诊断日志");
+      if std::fs::create_dir_all(&target).is_ok() {
+        let file_name = std::path::Path::new(&info.path)
+          .file_name()
+          .map(|n| n.to_os_string())
+          .unwrap_or_else(|| std::ffi::OsString::from("diag.txt"));
+        let dest = target.join(file_name);
+        if std::fs::copy(&info.path, &dest).is_ok() {
+          info.download_path = Some(dest.to_string_lossy().to_string());
+        }
+      }
+    }
+  }
+  #[cfg(target_os = "android")]
+  {
+    // 安卓：真落盘到系统「下载」（WebView 的 blob: 下载不落地，见 v0.6.6 审计 P1-9）。
+    if let Ok(message) = platform::mobile::save_log_to_downloads(&app, &info.path).await {
+      info.download_path = Some(message);
+    }
+  }
+  #[cfg(not(any(desktop, target_os = "android")))]
+  let _ = &app;
+  diag::info("diag.export", &[("ok", "1"), ("lines", "0")]);
+  Ok(info)
+}
+
+/// 把导出的日志交给系统分享面板。
+///
+/// 手机端必须走原生 `FileProvider + ACTION_SEND`（WebView 的 `blob:` 下载是假成功，
+/// 见 v0.6.6 审计 P1-9），桌面端则用系统的「打开方式」。
+#[tauri::command]
+async fn diag_log_share(app: AppHandle, path: String) -> Result<String, String> {
+  let stats = diag::stats();
+  let logs_root = std::path::PathBuf::from(&stats.dir);
+  let candidate = std::path::PathBuf::from(&path);
+  let canonical_root = logs_root
+    .canonicalize()
+    .map_err(|e| format!("日志目录不可用: {e}"))?;
+  let canonical_file = candidate
+    .canonicalize()
+    .map_err(|e| format!("找不到要分享的日志文件: {e}"))?;
+  if !canonical_file.starts_with(&canonical_root) {
+    return Err("只允许分享诊断日志目录里的文件".to_string());
+  }
+  let path_str = canonical_file.to_string_lossy().to_string();
+  #[cfg(target_os = "android")]
+  {
+    platform::mobile::share_log_file(&app, &path_str).await?;
+    return Ok("已打开系统分享面板".to_string());
+  }
+  #[cfg(not(target_os = "android"))]
+  {
+    let _ = &app;
+    #[cfg(desktop)]
+    {
+      let revealed = open::that_detached(&path_str).is_ok();
+      return Ok(if revealed {
+        "已用系统默认程序打开日志".to_string()
+      } else {
+        "系统打不开该文件，请用「复制最近 200 行」".to_string()
+      });
+    }
+    #[cfg(not(desktop))]
+    return Ok(format!("日志已导出到 {path_str}"));
+  }
+}
+
+#[tauri::command]
+async fn diag_log_clear() -> Result<diag::DiagStats, String> {
+  diag::clear_all()?;
+  Ok(diag::stats())
+}
+
 #[cfg(desktop)]
 fn resolve_default_app_data_dir() -> Option<std::path::PathBuf> {
   #[cfg(target_os = "macos")]
@@ -1950,6 +2109,8 @@ pub fn run() {
   builder
     .setup(|app| {
       let app_data_dir = app.path().app_data_dir()?;
+      diag::initialize(&app_data_dir);
+      diag::install_panic_hook();
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
       app.manage(Arc::clone(&session_mgr));
 
@@ -2207,6 +2368,7 @@ pub fn run() {
       delete_group_chat,
       send_group_message,
       retry_group_message,
+      cancel_group_message,
       adopt_group_message,
       start_group_orchestration,
       group_orchestration_action,
@@ -2243,11 +2405,18 @@ pub fn run() {
       test_cloud_sync,
       push_cloud_sync,
       pull_cloud_sync,
+      diag_log_event,
+      diag_log_overview,
+      diag_log_settings,
+      diag_log_export,
+      diag_log_share,
+      diag_log_clear,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")
     .run(|app_handle, event| {
       if matches!(event, tauri::RunEvent::Exit) {
+        diag::mark_clean_exit();
         singbox_sidecar::shutdown_all();
       }
       #[cfg(target_os = "macos")]

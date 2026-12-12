@@ -14,7 +14,12 @@ pub const HANDOFF_PACKET_BYTE_BUDGET: usize = 16 * 1024;
 /// 静默指令：被唤醒的成员只回这一句时，不产生空气泡、也不触发下一跳。
 pub const NO_REPLY_TOKEN: &str = "[[NO_REPLY]]";
 /// 自动接力的默认跳数上限（每个群聊可各自调整）。
-pub const DEFAULT_MAX_AGENT_HOPS: u32 = 8;
+///
+/// v0.6.7 从 8 收回 3：8 跳 × 每跳最多 2 个目标 = 最坏 255 次模型调用，
+/// 手机上表现为十几分钟一直「思考中」。真正的防线是下面的全局轮次预算。
+pub const DEFAULT_MAX_AGENT_HOPS: u32 = 3;
+/// 单次用户发言触发的**全局**成员调用预算（所有分叉共用，不是每条链单独算）。
+pub const DEFAULT_GROUP_TURN_BUDGET: u32 = 12;
 /// 自动接力跳数上限的硬上限，防止误设导致长时间自动循环。
 pub const MAX_AGENT_HOPS_CAP: u32 = 24;
 /// 单个回合在增量包里的正文上限（字节），超出按字符边界截断。
@@ -334,8 +339,36 @@ pub enum RelayDecision {
   Pause { notice: String },
 }
 
+/// 从全局预算里扣一次成员调用；返回 `false` 表示预算已用尽。
+pub fn consume_turn_budget(budget: &std::sync::atomic::AtomicU32) -> bool {
+  budget
+    .fetch_update(
+      std::sync::atomic::Ordering::SeqCst,
+      std::sync::atomic::Ordering::SeqCst,
+      |v| v.checked_sub(1),
+    )
+    .is_ok()
+}
+
 /// 接力断路器：`hop_depth` 是当前这一跳的深度（用户发言后第一跳为 0）。
 pub fn relay_decision(hop_depth: u32, max_agent_hops: u32) -> RelayDecision {
+  relay_decision_with_budget(hop_depth, max_agent_hops, DEFAULT_GROUP_TURN_BUDGET)
+}
+
+/// 接力断路器（带全局预算）：跳数到顶 **或** 本轮成员调用预算用尽都要停。
+pub fn relay_decision_with_budget(
+  hop_depth: u32,
+  max_agent_hops: u32,
+  budget_left: u32,
+) -> RelayDecision {
+  if budget_left == 0 {
+    return RelayDecision::Pause {
+      notice: format!(
+        "本轮自动接力的成员调用预算已用完（共 {} 次），已暂停自动接力，等你决定下一步。\n可以：直接发消息继续，或在正文 @ 指定成员再发一次。",
+        DEFAULT_GROUP_TURN_BUDGET
+      ),
+    };
+  }
   let cap = clamp_max_agent_hops(max_agent_hops);
   if hop_depth < cap {
     return RelayDecision::Relay;
@@ -754,7 +787,7 @@ mod tests {
     assert_eq!(clamp_max_agent_hops(0), 1);
     assert_eq!(clamp_max_agent_hops(8), 8);
     assert_eq!(clamp_max_agent_hops(999), MAX_AGENT_HOPS_CAP);
-    assert_eq!(clamp_max_agent_hops(DEFAULT_MAX_AGENT_HOPS), 8);
+    assert_eq!(clamp_max_agent_hops(DEFAULT_MAX_AGENT_HOPS), 3);
   }
 
   #[test]
@@ -970,5 +1003,38 @@ mod tests {
     assert_eq!(packet.included_turns, 0);
     assert_eq!(packet.omitted_turns, 0);
     assert!(packet.text.contains("[交接说明]"));
+  }
+
+  #[test]
+  fn global_turn_budget_stops_at_twelve() {
+    let budget = std::sync::atomic::AtomicU32::new(DEFAULT_GROUP_TURN_BUDGET);
+    let mut taken = 0;
+    while consume_turn_budget(&budget) {
+      taken += 1;
+      assert!(taken <= 64, "budget counter must terminate");
+    }
+    assert_eq!(taken, DEFAULT_GROUP_TURN_BUDGET as usize);
+    assert_eq!(taken, 12);
+  }
+
+  #[test]
+  fn relay_pauses_when_global_budget_is_exhausted() {
+    match relay_decision_with_budget(0, 3, 0) {
+      RelayDecision::Pause { notice } => {
+        assert!(notice.contains("预算已用完"), "notice: {notice}");
+      }
+      RelayDecision::Relay => panic!("exhausted budget must pause the relay"),
+    }
+    assert_eq!(relay_decision_with_budget(0, 3, 4), RelayDecision::Relay);
+    assert!(matches!(
+      relay_decision_with_budget(3, 3, 4),
+      RelayDecision::Pause { .. }
+    ));
+  }
+
+  #[test]
+  fn default_hops_are_back_to_three() {
+    assert_eq!(DEFAULT_MAX_AGENT_HOPS, 3);
+    assert_eq!(clamp_max_agent_hops(DEFAULT_MAX_AGENT_HOPS), 3);
   }
 }

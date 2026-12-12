@@ -1558,7 +1558,7 @@ pub async fn write_macos_cookies_to_store(
           }
         }
         let Some(ck) = (unsafe { NSHTTPCookie::cookieWithProperties(&props) }) else {
-          eprintln!("[cookie-import] macOS cookieWithProperties skipped: {} ({})", spec.name, spec.domain);
+          crate::diag_trace!("[cookie-import] macOS cookieWithProperties skipped: {} ({})", spec.name, spec.domain);
           continue;
         };
         ns_cookies.push(ck);

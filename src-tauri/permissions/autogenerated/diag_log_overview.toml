@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-diag-log-overview"
+description = "Enables the diag_log_overview command without any pre-configured scope."
+commands.allow = ["diag_log_overview"]
+
+[[permission]]
+identifier = "deny-diag-log-overview"
+description = "Denies the diag_log_overview command without any pre-configured scope."
+commands.deny = ["diag_log_overview"]
